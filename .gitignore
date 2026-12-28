@@ -1,0 +1,16 @@
+# Runtime user data & local cache
+config.json
+catalog.db
+catalog.db-wal
+catalog.db-shm
+light.png
+dark.png
+miku.png
+teto.png
+
+# Python & build artifacts
+__pycache__/
+*.py[cod]
+_build_tmp/
+*.spec
+IRCBookFetcher.exe
