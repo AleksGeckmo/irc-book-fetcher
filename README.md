@@ -6,6 +6,7 @@
 
 [![Build & Test](https://github.com/AleksGeckmo/irc-book-fetcher/actions/workflows/build.yml/badge.svg)](https://github.com/AleksGeckmo/irc-book-fetcher/actions/workflows/build.yml)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-2b2b33?style=flat)
+[![Downloads](https://img.shields.io/github/downloads/AleksGeckmo/irc-book-fetcher/total?style=flat&color=2b2b33)](https://github.com/AleksGeckmo/irc-book-fetcher/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4ade80?style=flat)](LICENSE)
 ![AI-Built with Google Gemini](https://img.shields.io/badge/AI--Built-Google%20Gemini%20%2F%20Antigravity-f59e0b?style=flat)
 
