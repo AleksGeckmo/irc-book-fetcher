@@ -837,6 +837,45 @@ class TestEndToEndMockIrcDcc(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_receive_dcc_stall_timeout_raises_dcc_error(self) -> None:
+        async def _run() -> None:
+            async def _silent_bot(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                try:
+                    await asyncio.sleep(3.0)
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            srv = await asyncio.start_server(_silent_bot, "127.0.0.1", 0)
+            port = srv.sockets[0].getsockname()[1]
+
+            with tempfile.TemporaryDirectory() as td:
+                store = CatalogStore(Path(td) / "stall.db")
+                engine = BookFetcherEngine(
+                    store=store,
+                    config_getter=lambda: {},
+                    emit=lambda _e, _d: None,
+                    allow_loopback_for_tests=True,
+                    local_ip_override="127.0.0.1",
+                )
+                try:
+                    ip_int = int(ipaddress.IPv4Address("127.0.0.1"))
+                    offer = parse_dcc_send(f"DCC SEND stall.epub {ip_int} {port} 100", sender="Bot")
+                    assert offer is not None
+                    with self.assertRaises(DccError) as ctx:
+                        await asyncio.wait_for(
+                            engine.irc.receive_dcc(offer, bind_ip="127.0.0.1", stall_timeout=0.6),
+                            timeout=3.0,
+                        )
+                    self.assertIn("stalled", str(ctx.exception).lower())
+                finally:
+                    await engine.shutdown()
+                    srv.close()
+                    await srv.wait_closed()
+                    store.close()
+
+        asyncio.run(_run())
+
     def test_non_search_bot_no_matches_notice_does_not_abort_search(self) -> None:
         async def _serve_once(payload: bytes) -> tuple[asyncio.Server, int]:
             async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

@@ -62,7 +62,7 @@ from vpn_gate import (
     resolve_network_interface,
 )
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 
@@ -1257,7 +1257,7 @@ class SettingsDialog(QDialog):
 
         self.use_tls = QCheckBox("Use TLS (recommended for IRCHighWay)")
         self.use_tls.setChecked(bool(cfg.get("use_tls", True)))
-        self.verify_tls = QCheckBox("Verify TLS certificate (off for self-signed IRC)")
+        self.verify_tls = QCheckBox("Verify TLS certificate (recommended; turn off for self-signed IRC)")
         self.verify_tls.setChecked(bool(cfg.get("verify_tls_cert", False)))
         self.verify_mullvad_exit = QCheckBox("Verify Mullvad exit IP (catches Split Tunneling leaks)")
         self.verify_mullvad_exit.setChecked(bool(cfg.get("verify_mullvad_exit_ip", True)))
@@ -1321,6 +1321,19 @@ class SettingsDialog(QDialog):
             return
 
         prev = self.backend.get_config()
+        new_iface = str(self.iface_combo.currentData() or INTERFACE_AUTO_VPN)
+        if new_iface == INTERFACE_ANY and str(prev.get("network_interface", INTERFACE_AUTO_VPN)) != INTERFACE_ANY:
+            answer = QMessageBox.warning(
+                self,
+                "Disable VPN Lock?",
+                "Selecting 'Any interface' turns off VPN IP-leak protection.\n\n"
+                "Your real IP address will be visible to IRC servers and file bots.\n\n"
+                "Are you sure you want to continue?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
         new_port = int(self.port.value())
         new_tls = self.use_tls.isChecked()
         target_changed = (
@@ -1335,7 +1348,7 @@ class SettingsDialog(QDialog):
                 "channel": self.channel.text().strip() or "#ebooks",
                 "search_prefix": self.search_prefix.text().strip() or "@search",
                 "download_dir": download_dir,
-                "network_interface": str(self.iface_combo.currentData() or INTERFACE_AUTO_VPN),
+                "network_interface": new_iface,
                 "custom_nick": self.custom_nick.text().strip(),
                 "join_settle_seconds": int(self.join_settle.value()),
                 "cooldown_seconds": int(self.cooldown.value()),
@@ -1401,7 +1414,7 @@ class ChannelsDialog(QDialog):
         self.channel = QLineEdit()
         self.prefix = QLineEdit("@search")
         self.use_tls = QCheckBox("Use TLS")
-        self.verify_tls = QCheckBox("Verify TLS certificate (off for self-signed IRC)")
+        self.verify_tls = QCheckBox("Verify TLS certificate (recommended; turn off for self-signed IRC)")
 
         form.addRow("Preset Name", self.name)
         form.addRow("IRC Server", self.server)
@@ -1452,7 +1465,7 @@ class ChannelsDialog(QDialog):
         self.channel.setText("#")
         self.prefix.setText("@search")
         self.use_tls.setChecked(True)
-        self.verify_tls.setChecked(False)
+        self.verify_tls.setChecked(True)
 
     def _save(self) -> None:
         srv = self.server.text().strip()
@@ -1970,8 +1983,8 @@ class MainWindow(QMainWindow):
     def _render_vpn(self, vpn: dict) -> None:
         mode = vpn.get("mode", "vpn")
         if vpn.get("connected") and mode == "any":
-            self.vpn_pill.setText("● Any interface (Direct)")
-            self.vpn_pill.setObjectName("statusPill")
+            self.vpn_pill.setText("● No VPN Lock · Direct")
+            self.vpn_pill.setObjectName("statusPillWarn")
             self.vpn_banner.setVisible(False)
             if not self.backend.engine.search_state.get("active"):
                 self.search_btn.setEnabled(True)

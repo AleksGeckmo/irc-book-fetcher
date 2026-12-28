@@ -34,11 +34,19 @@ jobs:
       - name: Build IRCBookFetcher.exe
         run: python scripts/build_exe.py
 
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 IRCBookFetcher.exe).Hash.ToLower()
+          "$hash  IRCBookFetcher.exe" | Set-Content -Encoding ascii SHA256SUMS.txt
+
       - name: Upload executable artifact
         uses: actions/upload-artifact@v4
         with:
           name: IRCBookFetcher-windows
-          path: IRCBookFetcher.exe
+          path: |
+            IRCBookFetcher.exe
+            SHA256SUMS.txt
 
   release:
     needs: test-and-build
@@ -55,4 +63,6 @@ jobs:
       - name: Attach to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: IRCBookFetcher.exe
+          files: |
+            IRCBookFetcher.exe
+            SHA256SUMS.txt
