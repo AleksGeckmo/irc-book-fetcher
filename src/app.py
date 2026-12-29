@@ -62,7 +62,7 @@ from vpn_gate import (
     resolve_network_interface,
 )
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 
@@ -1247,6 +1247,10 @@ class SettingsDialog(QDialog):
         form.addRow("Search Command", self.search_prefix)
         form.addRow("Library Folder", dir_row)
         form.addRow("Network Interface", iface_row)
+        iface_hint = QLabel("Auto detects common VPN adapters. If yours isn't listed as active, pick it manually above.")
+        iface_hint.setObjectName("muted")
+        iface_hint.setWordWrap(True)
+        form.addRow("", iface_hint)
         form.addRow("Custom Nick (optional)", self.custom_nick)
         form.addRow("Join Settle Delay", self.join_settle)
         form.addRow("Cooldown", self.cooldown)
@@ -1676,6 +1680,9 @@ class MainWindow(QMainWindow):
         self.vpn_banner_lbl = QLabel("Outbound traffic locked: bound network interface is disconnected.")
         self.vpn_banner_lbl.setStyleSheet("color: #fecaca; font-weight: 600;")
         vb.addWidget(self.vpn_banner_lbl, 1)
+        pick_btn = QPushButton("Pick Adapter…")
+        pick_btn.clicked.connect(self._open_settings)
+        vb.addWidget(pick_btn)
         recheck_btn = QPushButton("Recheck VPN")
         recheck_btn.clicked.connect(self.backend.recheck_vpn)
         vb.addWidget(recheck_btn)

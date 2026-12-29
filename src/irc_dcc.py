@@ -926,6 +926,10 @@ class BookFetcherEngine:
                 "sorry, no",
                 "did not match",
             )
+            _no_match_re = re.compile(
+                r"\b(?:" + "|".join(re.escape(p) for p in _no_match_phrases) + r")\b",
+                re.IGNORECASE,
+            )
 
             def on_notice(sender: str, msg: str) -> None:
                 nonlocal bot_replied, no_results_msg
@@ -934,7 +938,7 @@ class BookFetcherEngine:
                 if is_bot:
                     bot_replied = True
                 self._set_search_state(notice=f"[{sender}] {msg}")
-                if s_low.startswith("search") and any(p in msg.lower() for p in _no_match_phrases):
+                if s_low.startswith("search") and _no_match_re.search(msg):
                     no_results_msg = f"[{sender}] {msg}"
                     no_results_evt.set()
 

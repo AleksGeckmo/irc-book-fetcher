@@ -139,7 +139,19 @@ class TestVpnGate(unittest.TestCase):
         st_none = match_network_interface(windows_noise, INTERFACE_AUTO_VPN)
         self.assertFalse(st_none.connected)
 
-        for good_name in ("wg0", "tun0", "utun3", "tap0"):
+        for good_name in (
+            "wg0",
+            "tun0",
+            "utun3",
+            "tap0",
+            "ProTUN",
+            "wgpia0",
+            "Wintun Userspace Tunnel",
+            "SurfsharkWireguard",
+            "CloudflareWARP",
+            "ExpressVPN TAP Adapter",
+            "Work VPN",
+        ):
             st_ok = match_network_interface(
                 windows_noise + [{"name": good_name, "ipv4": "10.8.0.2"}],
                 INTERFACE_AUTO_VPN,
@@ -1024,6 +1036,99 @@ class TestEndToEndMockIrcDcc(unittest.TestCase):
                     await engine.irc.disconnect()
                     irc_srv.close()
                     await irc_srv.wait_closed()
+                    store.close()
+
+        asyncio.run(_run())
+
+    def test_500_matches_notice_does_not_abort_search(self) -> None:
+        async def _serve_once(payload: bytes) -> tuple[asyncio.Server, int]:
+            async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                try:
+                    writer.write(payload)
+                    await writer.drain()
+                    try:
+                        await asyncio.wait_for(reader.readexactly(4), timeout=2)
+                    except Exception:
+                        pass
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            srv = await asyncio.start_server(_handle, "127.0.0.1", 0)
+            return srv, srv.sockets[0].getsockname()[1]
+
+        async def _run() -> None:
+            real_zip = _make_zip_bytes({"results.txt": b"!Firebound %01% Mary Shelley - Frankenstein.epub ::INFO:: 1 MB\n"})
+            dcc_servers: list[asyncio.Server] = []
+
+            async def _mock_irc(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                nick = "user"
+                try:
+                    while True:
+                        raw = await reader.readline()
+                        if not raw:
+                            break
+                        line = raw.decode("utf-8").strip()
+                        if line.startswith("NICK "):
+                            nick = line.split(" ", 1)[1]
+                        elif line.startswith("USER "):
+                            writer.write(f":mock.irc 001 {nick} :Welcome\r\n".encode())
+                            await writer.drain()
+                        elif line.startswith("JOIN "):
+                            chan = line.split(" ", 1)[1]
+                            writer.write(f":mock.irc 366 {nick} {chan} :End of /NAMES\r\n".encode())
+                            await writer.drain()
+                        elif line.startswith("PRIVMSG ") and ":@search " in line:
+                            writer.write(
+                                f':SearchBot NOTICE {nick} :Your search for "classics" returned 500 matches. Sending results.\r\n'.encode()
+                            )
+                            await writer.drain()
+                            await asyncio.sleep(0.1)
+                            s1, p1 = await _serve_once(real_zip)
+                            dcc_servers.append(s1)
+                            ip_int = int(ipaddress.IPv4Address("127.0.0.1"))
+                            writer.write(
+                                f":SearchBot PRIVMSG {nick} :\x01DCC SEND results.zip {ip_int} {p1} {len(real_zip)}\x01\r\n".encode()
+                            )
+                            await writer.drain()
+                        elif line.startswith("QUIT"):
+                            break
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            irc_srv = await asyncio.start_server(_mock_irc, "127.0.0.1", 0)
+            irc_port = irc_srv.sockets[0].getsockname()[1]
+
+            with tempfile.TemporaryDirectory() as td:
+                store = CatalogStore(Path(td) / "m500.db")
+                cfg = {
+                    "server": "127.0.0.1",
+                    "port": irc_port,
+                    "use_tls": False,
+                    "channel": "#ebooks",
+                    "search_prefix": "@search",
+                    "download_dir": td,
+                    "search_timeout_seconds": 10,
+                }
+                engine = BookFetcherEngine(
+                    store=store,
+                    config_getter=lambda: cfg,
+                    emit=lambda _e, _d: None,
+                    allow_loopback_for_tests=True,
+                    local_ip_override="127.0.0.1",
+                )
+                try:
+                    res = await asyncio.wait_for(engine.run_search("classics"), timeout=5.0)
+                    self.assertEqual(len(res["entries"]), 1)
+                    self.assertEqual(res["entries"][0]["bot"], "Firebound")
+                finally:
+                    await engine.shutdown()
+                    irc_srv.close()
+                    await irc_srv.wait_closed()
+                    for s in dcc_servers:
+                        s.close()
+                        await s.wait_closed()
                     store.close()
 
         asyncio.run(_run())
