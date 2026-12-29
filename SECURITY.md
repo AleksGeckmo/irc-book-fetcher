@@ -19,7 +19,7 @@ IRC Book Fetcher is an open-source personal utility shared **as-is** under the M
 - **Unsigned release binary:** `IRCBookFetcher.exe` is not code-signed. Verify its SHA-256 against `SHA256SUMS.txt` on the Release page, inspect the GitHub Actions workflow, or run directly from source (`python src/app.py`).
 - **Self-signed IRC TLS certificates:** IRCHighWay uses a self-signed cert, so certificate verification is disabled on that preset (still encrypted, but vulnerable to active MITM on untrusted paths). New custom presets default to certificate verification **on**.
 - **OS DNS resolution:** If your VPN client is misconfigured and does not tunnel DNS, hostname lookups for IRC servers can leak outside the VPN. DCC transfers use raw IPv4 addresses and do not trigger DNS lookups.
-- **`Any interface` mode:** Disables VPN IP-leak protection entirely (requires explicit confirmation in Settings and shows an amber `No VPN Lock` indicator).
+- **`Any interface` mode (dangerous):** Disables VPN IP-leak protection entirely and exposes your real IP address to IRC servers and file bots. Only use this mode if you fully understand the risks (it requires explicit confirmation in Settings and displays an amber `No VPN Lock` indicator).
 - **Downloaded file contents:** Treat files from third-party IRC bots as untrusted and open them in a standard e-reader or sandboxed viewer.
 
 ## Reporting a Vulnerability

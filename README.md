@@ -38,7 +38,7 @@ If you've never used IRC before, **think of IRC book channels like a Discord ser
 
 ## Safety & Privacy
 
-- **VPN IP-Leak Protection (qBittorrent-style):** Automatically locks all IRC and DCC traffic to your VPN network adapter (Mullvad, ProtonVPN, WireGuard, IVPN, NordLynx, OpenVPN, and more). If your VPN drops, in-flight transfers cancel immediately and traffic stops with zero fallback — so your real IP isn't exposed as long as you're on a VPN. Includes an optional Mullvad Split-Tunneling check (and an `Any interface` option if you choose to run without a VPN).
+- **VPN IP-Leak Protection (qBittorrent-style):** Automatically locks all IRC and DCC traffic to your VPN network adapter (Mullvad, ProtonVPN, WireGuard, IVPN, NordLynx, OpenVPN, and more). If your VPN drops, in-flight transfers cancel immediately and traffic stops with zero fallback — so your real IP isn't exposed as long as you're on a VPN. Includes an optional Mullvad Split-Tunneling check. *(Warning: switching to `Any interface` is **dangerous** — it disables IP-leak protection and exposes your real IP to IRC servers and bots. Only use it if you fully understand the risks.)*
 - **Randomized IRC Identity:** Generates a fresh, natural-looking nickname, username, realname, and client version on every launch so you aren't reusing the same identity across sessions. *(Can be toggled off in Settings if you prefer a custom nick.)*
 - **Safe File Handling:** Blocks dangerous executable and script extensions from bots (`.exe`, `.bat`, `.ps1`, `.vbs`, `.msi`, etc.), protects against ZIP bombs and malformed DCC redirects, sanitizes filenames, and opens zero listening ports on your PC.
 
@@ -46,7 +46,7 @@ If you've never used IRC before, **think of IRC book channels like a Discord ser
 
 ## Quick Start
 
-1. **Connect your VPN** (or choose `Any interface` in **Settings**).
+1. **Connect your VPN.**
 2. **Download `IRCBookFetcher.exe`** from [**Releases**](https://github.com/AleksGeckmo/irc-book-fetcher/releases/latest) — no Python or build step required.
 3. **Search for public-domain or open-license books, pick your titles, and click Download Selected.**
 
