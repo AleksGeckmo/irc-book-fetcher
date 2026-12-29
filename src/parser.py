@@ -21,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import io
 import re
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 import zipfile
 
 _EBOOK_EXTENSIONS = {
@@ -69,7 +69,7 @@ _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 #   "Title [eng]  (EPUB) 1.4 MB"
 #   "Title (audiobook) (Narrated by: ...)  (M4B) 640.5 MB - [Literature & Fiction]"
 _PAREN_FMT_SIZE_RE = re.compile(
-    r"\s+\((?P<fmt>EPUB|PDF|MOBI|AZW3|AZW|FB2|DJVU|TXT|CBZ|CBR|M4B|MP3|OGG|ZIP|RAR)\)"
+    r"\s+\((?P<fmt>EPUB|PDF|MOBI|AZW3|AZW|KF8|FB2|DJVU|TXT|DOCX|RTF|LIT|CBZ|CBR|M4B|M4A|MP3|OGG|OPUS|FLAC|AAC|ZIP|RAR|7Z)\)"
     r"\s+(?P<size>\d+(?:\.\d+)?\s*(?:B|KB|K|MB|M|GB|G))"
     r"(?:\s*-\s*\[[^\]]+\])?\s*$",
     re.IGNORECASE,
@@ -77,7 +77,7 @@ _PAREN_FMT_SIZE_RE = re.compile(
 
 # Inner format tags before archive extension, e.g. "(epub).rar", "(audiobook).zip"
 _INNER_FMT_TAG_RE = re.compile(
-    r"\s*\((?P<tag>epub|pdf|mobi|azw3|azw|fb2|djvu|txt|cbz|cbr|audiobook|m4b|mp3)\)\s*$",
+    r"\s*\((?P<tag>epub|pdf|mobi|azw3|azw|kf8|fb2|djvu|txt|docx|rtf|lit|cbz|cbr|audiobook|m4b|m4a|mp3|opus|flac|aac)\)\s*$",
     re.IGNORECASE,
 )
 
@@ -85,9 +85,9 @@ _INNER_FMT_TAG_RE = re.compile(
 _BOT_PREFIX_RES = (
     re.compile(r"^(?:%[A-Za-z0-9_-]+%\s+)+"),           # Firebound: %03EBF6ED14E9%
     re.compile(r"^[0-9a-fA-F]{6,16}\s*\|\s*"),          # TrainFiles / artemis_serv: fc702c51df4f |
-    re.compile(r"^\d{4,8}\s+"),                          # Firetown: 195227
     re.compile(r"^[A-Za-z0-9+/=_-]{16,32}\s+-\s+"),     # Ashurbanipal: /1uz+aw/KqNEnl4Fzpcr6A -
 )
+_FIRETOWN_PREFIX_RE = re.compile(r"^\d{4,8}\s+")        # Firetown: 195227
 
 # Display-only noise tags to strip from title/author
 _NOISE_BRACKET_RE = re.compile(
@@ -103,12 +103,22 @@ _NOISE_PAREN_RE = re.compile(
 # Detect series-first pattern: "Goblin Slayer - Vol 06", "Goblin Slayer - Volume 02", etc.
 _VOLUME_HEAD_RE = re.compile(
     r"^(?:vol(?:ume)?\.?\s*\d+|book\s*\d+|part\s*\d+|ch(?:apter)?\.?\s*\d+|#\s*\d+|"
-    r"side\s+story|dai\s+katana|year\s+one)\b",
+    r"side\s+story)\b",
     re.IGNORECASE,
 )
 
 # Detect "[Series 01]" or "(Series 01)" middle segment
 _WRAPPED_SERIES_RE = re.compile(r"^[\[(]([^\]\)]+)[\])]$")
+
+# Detect "Title by Author" (supports initials like J.K. Rowling / A. E. van Vogt, Dr. Seuss, O'Brien)
+_BY_AUTHOR_RE = re.compile(
+    r"^(.+?)\s+by\s+("
+    r"(?:(?:[A-Z]\.(?:\s*[A-Z]\.)*\s+)|(?:(?:Dr|Mr|Mrs|Ms|Prof|Sir|St)\.?\s+)|(?:[A-Z][a-zA-Z'\-]+\s+))"
+    r"(?:(?:van|von|de|del|della|da|di|du|la|le|st\.?|mac|mc)\s+)*"
+    r"[A-Z][a-zA-Z'\-]{1,}"
+    r"(?:\s+[A-Z][a-zA-Z'\-]{1,})?"
+    r")$"
+)
 
 
 @dataclass
@@ -207,11 +217,17 @@ def _parse_size(text: str) -> Tuple[str, int]:
     return f"{num_str} {display_unit}", size_bytes
 
 
-def _strip_bot_prefixes(text: str) -> str:
+def _strip_bot_prefixes(text: str, bot: str = "") -> str:
     work = text.strip()
+    is_firetown = (bot or "").lower() == "firetown"
     changed = True
     while changed:
         changed = False
+        if is_firetown:
+            new_work = _FIRETOWN_PREFIX_RE.sub("", work, count=1).strip()
+            if new_work != work:
+                work = new_work
+                changed = True
         for pat in _BOT_PREFIX_RES:
             new_work = pat.sub("", work, count=1).strip()
             if new_work != work:
@@ -275,9 +291,6 @@ def _detect_format_size_stem(filename: str, existing_size_text: str = "", existi
         elif ext in _EBOOK_EXTENSIONS:
             fmt = ext
             stem = stem[: m.start()].strip()
-        else:
-            fmt = ext
-            stem = stem[: m.start()].strip()
 
     return fmt, size_text, size_bytes, stem
 
@@ -293,30 +306,35 @@ def _clean_display_text(text: str) -> str:
 
 
 def _split_author_title(stem: str, bot: str = "") -> Tuple[str, str]:
-    work = _strip_bot_prefixes(stem)
+    work = _strip_bot_prefixes(stem, bot=bot)
     work = _clean_display_text(work)
     if not work:
         return "—", stem.strip()
 
-    # Check "Title by Author" (only if no " - " separator)
+    # Check "Title by Author" (only if no " - " separator; reject repeated-word phrases like "Step by Step Guide")
     if " - " not in work:
-        m_by = re.match(r"^(.+?)\s+by\s+([A-Z][^,]{2,50})$", work)
+        m_by = _BY_AUTHOR_RE.match(work)
         if m_by:
-            return m_by.group(2).strip(), m_by.group(1).strip()
+            cand_title = m_by.group(1).strip()
+            cand_author = m_by.group(2).strip()
+            t_words = cand_title.split()
+            a_words = cand_author.split()
+            if t_words and a_words and t_words[-1].lower() != a_words[0].lower():
+                return cand_author, cand_title
 
     parts = [p.strip() for p in re.split(r"\s+-\s+", work) if p.strip()]
     if len(parts) >= 3:
         author = parts[0]
         # Handle "Author - [Series 01] - Title" or "Author - (Series 01) - Title"
-        if _WRAPPED_SERIES_RE.match(parts[1]):
-            series_inner = _WRAPPED_SERIES_RE.match(parts[1]).group(1).strip()  # type: ignore[union-attr]
+        m_ser = _WRAPPED_SERIES_RE.match(parts[1])
+        if m_ser:
+            series_inner = m_ser.group(1).strip()
             rest_title = " - ".join(parts[2:])
             title = f"{rest_title} [{series_inner}]" if series_inner.lower() not in rest_title.lower() else rest_title
             return author, title
-        # Series-first with 3 parts: "Goblin Slayer - Side Story - Vol 01"
-        if _VOLUME_HEAD_RE.match(parts[1]) or _VOLUME_HEAD_RE.match(parts[2]):
-            if _VOLUME_HEAD_RE.match(parts[1]):
-                return "—", " — ".join(parts)
+        # Series-first with 3 parts: "Series - Vol 01 - Subtitle"
+        if _VOLUME_HEAD_RE.match(parts[1]):
+            return "—", " — ".join(parts)
         return author, " - ".join(parts[1:])
 
     if len(parts) == 2:
@@ -362,16 +380,13 @@ def parse_trigger_line(line: str, channel: str = "") -> CatalogEntry | None:
 
     info_part = ""
     trigger_part = raw
-    if "::INFO::" in raw:
-        trigger_part, info_part = raw.split("::INFO::", 1)
-        trigger_part = trigger_part.strip()
-        info_part = info_part.strip()
-    elif "::info::" in raw.lower():
-        idx = raw.lower().index("::info::")
-        trigger_part = raw[:idx].strip()
-        info_part = raw[idx + 8 :].strip()
+    info_split = re.split(r"::INFO::", raw, maxsplit=1, flags=re.IGNORECASE)
+    if len(info_split) == 2:
+        trigger_part = info_split[0].strip()
+        info_part = info_split[1].strip()
 
-    trigger_part = re.sub(r"[\x00-\x1f\x7f]+", "", trigger_part).strip()
+    # Preserve \t (\x09) until after tab-separated size check
+    trigger_part = re.sub(r"[\x00-\x08\x0a-\x1f\x7f]+", "", trigger_part).strip()
     m = re.match(r"^!(\S+)\s+(.+)$", trigger_part)
     if not m:
         return None
@@ -387,7 +402,9 @@ def parse_trigger_line(line: str, channel: str = "") -> CatalogEntry | None:
         if tail_match and not _PAREN_FMT_SIZE_RE.search(filename):
             info_part = tail_match.group(1)
             filename = filename[: tail_match.start()].strip()
-            trigger_part = f"!{bot} {filename}"
+
+    filename = filename.replace("\t", " ").strip()
+    trigger_part = f"!{bot} {filename}"
 
     size_text, size_bytes = _parse_size(info_part)
     if not size_text and len(raw) > len(trigger_part):
@@ -444,8 +461,13 @@ def reparse_entry(entry: dict) -> dict:
     return merged
 
 
-def deduplicate_entries(entries: List[dict]) -> List[dict]:
-    """Group entries by dedupe_key, preferring direct non-RAR copies with size info."""
+def deduplicate_entries(
+    entries: List[dict],
+    *,
+    deprioritized_bots: Optional[Set[str]] = None,
+) -> List[dict]:
+    """Group entries by dedupe_key, preferring active non-RAR copies with size info."""
+    dep = {b.lower() for b in (deprioritized_bots or set())}
     groups: Dict[str, List[dict]] = {}
     order: List[str] = []
     for entry in entries:
@@ -458,12 +480,13 @@ def deduplicate_entries(entries: List[dict]) -> List[dict]:
     result: List[dict] = []
     for key in order:
         group = groups[key]
-        # Prefer direct (non-RAR) formats and entries with a known file size
-        def _rank(item: dict) -> Tuple[int, int]:
+        # Prefer non-deprioritized bots, direct (non-RAR) formats, and known file size
+        def _rank(item: dict) -> Tuple[int, int, int]:
+            not_dep = 0 if str(item.get("bot", "")).lower() in dep else 1
             fmt = str(item.get("format", "")).upper()
-            is_direct = 1 if "(RAR)" not in fmt and fmt not in ("RAR", "7Z") else 0
+            is_direct = 1 if "(RAR)" not in fmt and "(7Z)" not in fmt and fmt not in ("RAR", "7Z") else 0
             has_size = 1 if int(item.get("size_bytes", 0) or 0) > 0 else 0
-            return (is_direct, has_size)
+            return (not_dep, is_direct, has_size)
 
         ranked = sorted(group, key=_rank, reverse=True)
         primary = dict(ranked[0])

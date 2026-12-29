@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -22,11 +23,11 @@ import socket
 import ssl
 import struct
 import time
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import zipfile
 
 from identity import Identity, generate_identity, generate_nick
-from parser import extract_text_from_archive, parse_search_results
+from parser import _make_dedupe_key, extract_text_from_archive, parse_search_results
 from storage import CatalogStore
 from vpn_gate import (
     INTERFACE_AUTO_VPN,
@@ -38,10 +39,12 @@ from vpn_gate import (
 
 EventCallback = Callable[[str, Dict[str, Any]], None]
 
-_EBOOK_EXTS = {".epub", ".pdf", ".mobi", ".azw3", ".azw", ".kf8", ".fb2", ".txt", ".djvu", ".cbz", ".cbr"}
+_PRIMARY_EBOOK_EXTS = {".epub", ".pdf", ".mobi", ".azw3", ".azw", ".kf8", ".fb2", ".djvu", ".cbz", ".cbr"}
 _DANGEROUS_EXTS = {
-    ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".msi",
-    ".scr", ".lnk", ".hta", ".com", ".pif", ".dll", ".reg", ".wsf", ".wsh",
+    ".exe", ".bat", ".cmd", ".ps1", ".ps2", ".psc1", ".vbs", ".vbe", ".js", ".jse", ".msi",
+    ".msp", ".msu", ".scr", ".lnk", ".url", ".scf", ".hta", ".com", ".pif", ".dll", ".reg",
+    ".wsf", ".wsh", ".iso", ".img", ".vhd", ".vhdx", ".cpl", ".msc", ".inf", ".jar", ".py",
+    ".pyw", ".gadget", ".jnlp", ".application", ".appref-ms",
 }
 _WIN_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
@@ -59,7 +62,6 @@ _DCC_SEND_RE = re.compile(
     r'(?P<ip>\d+)\s+(?P<port>\d+)(?:\s+(?P<size>\d+))?(?:\s+(?P<token>\S+))?$',
     re.IGNORECASE,
 )
-_PREFIX_NICK_RE = re.compile(r"^:([^!\s]+)")
 _INVALID_WIN_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _CTRL_LINE_RE = re.compile(r"[\r\n\x00]+")
 _MIRC_COLOR_RE = re.compile(r"\x03(?:\d{1,2}(?:,\d{1,2})?)?|\x02|\x0f|\x16|\x1d|\x1f")
@@ -135,15 +137,23 @@ def _sanitize_channel(channel: str) -> str:
     return cleaned if cleaned.startswith("#") else f"#{cleaned}"
 
 
+def _sanitize_custom_nick(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "", str(raw or "").strip())
+    return re.sub(r"^[^A-Za-z]+", "", cleaned)[:12]
+
+
 def sanitize_filename(name: str) -> str:
     base = os.path.basename((name or "download.bin").replace("\\", "/")).strip()
     base = _INVALID_WIN_CHARS_RE.sub("_", base).rstrip(" .")
     if not base:
         return "download.bin"
     p = Path(base)
-    stem, suffix = p.stem, p.suffix
-    if stem.upper() in _WIN_RESERVED_NAMES:
-        stem = f"_{stem}"
+    stem, suffix = p.stem.rstrip(" ."), p.suffix.rstrip(" .")
+    if len(suffix) > 20:
+        suffix = suffix[:20]
+    first_part = base.split(".", 1)[0].rstrip(" .").upper()
+    if first_part in _WIN_RESERVED_NAMES or stem.upper() in _WIN_RESERVED_NAMES:
+        stem = f"_{stem}" if stem else "_file"
     max_stem = max(1, 160 - len(suffix))
     if len(stem) > max_stem:
         stem = stem[:max_stem].rstrip(" .")
@@ -181,26 +191,91 @@ def _verify_file_header(path: Path, expected_ext: str) -> None:
         raise DccError(f"File header mismatch for {ext} (expected ZIP/EPUB signature).")
     if ext == ".pdf" and not head.startswith(b"%PDF-"):
         raise DccError("File header mismatch for .pdf (missing %PDF- signature).")
+    if ext == ".rar" and not head.startswith(b"Rar!"):
+        raise DccError("File header mismatch for .rar (missing Rar! signature).")
+
+
+def _resolve_output_dir(base_dir: Path, author: str, organize_by_author: bool) -> Path:
+    if organize_by_author and author and author.strip() not in ("", "—", "Unknown"):
+        sub = sanitize_filename(author).strip(" .")
+        if sub:
+            target = base_dir / sub
+            if target.resolve().parent == base_dir.resolve():
+                return target
+    return base_dir
+
+
+def _build_clean_filename(title: str, author: str, ext: str) -> str:
+    t = (title or "").strip()
+    a = (author or "").strip()
+    if a and a not in ("—", "Unknown"):
+        base = f"{a} - {t}"
+    else:
+        base = t
+    return sanitize_filename(f"{base}{ext}")
+
+
+def _validate_book_zip_safety(zip_path: Path) -> None:
+    """Inspect ZIP archive for dangerous members, ZIP bombs, or corruption; delete on failure."""
+    if zip_path.suffix.lower() != ".zip":
+        return
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            members = [m for m in zf.infolist() if not m.is_dir()]
+            total_uncompressed = 0
+            for m in members:
+                ext = Path(sanitize_filename(m.filename)).suffix.lower()
+                if ext in _DANGEROUS_EXTS:
+                    zf.close()
+                    zip_path.unlink(missing_ok=True)
+                    raise DccError(f"Blocked ZIP containing dangerous file type '{ext}'.")
+                if m.file_size > _MAX_EXTRACT_BYTES:
+                    zf.close()
+                    zip_path.unlink(missing_ok=True)
+                    raise DccError(
+                        f"Blocked oversized ZIP member ({m.file_size:,} B exceeds {_MAX_EXTRACT_BYTES:,} B)."
+                    )
+                total_uncompressed += max(0, int(m.file_size))
+                if total_uncompressed > _MAX_EXTRACT_BYTES:
+                    zf.close()
+                    zip_path.unlink(missing_ok=True)
+                    raise DccError(
+                        f"Blocked oversized ZIP archive (total exceeds {_MAX_EXTRACT_BYTES:,} B)."
+                    )
+    except DccError:
+        zip_path.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        zip_path.unlink(missing_ok=True)
+        raise DccError(f"Rejected corrupt or unreadable ZIP archive: {exc}") from exc
 
 
 def _maybe_extract_single_book_zip(zip_path: Path, dest_dir: Path) -> Path:
-    """If zip_path contains a single safe ebook file, extract it into dest_dir."""
+    """Validate ZIP safety and extract a single ebook file into dest_dir."""
     if zip_path.suffix.lower() != ".zip":
         return zip_path
+    _validate_book_zip_safety(zip_path)
+    target_path: Optional[Path] = None
     try:
         dest_resolved = dest_dir.resolve()
         with zipfile.ZipFile(zip_path, "r") as zf:
             members = [m for m in zf.infolist() if not m.is_dir()]
-            ebooks = [m for m in members if Path(m.filename).suffix.lower() in _EBOOK_EXTS]
-            if len(ebooks) != 1:
-                return zip_path
-            member = ebooks[0]
-            if member.file_size > _MAX_EXTRACT_BYTES:
+            primary = [m for m in members if Path(m.filename).suffix.lower() in _PRIMARY_EBOOK_EXTS]
+            if len(primary) == 1:
+                member = primary[0]
+            elif len(primary) == 0:
+                txts = [m for m in members if Path(m.filename).suffix.lower() == ".txt"]
+                if len(txts) != 1:
+                    return zip_path
+                member = txts[0]
+            else:
                 return zip_path
             target_name = sanitize_filename(member.filename)
             target_path = unique_dest_path(dest_dir, target_name)
             if target_path.resolve().parent != dest_resolved:
-                return zip_path
+                zf.close()
+                zip_path.unlink(missing_ok=True)
+                raise DccError("Rejected unsafe extraction path inside ZIP.")
             written = 0
             with zf.open(member, "r") as src, target_path.open("wb") as dst:
                 while True:
@@ -211,12 +286,25 @@ def _maybe_extract_single_book_zip(zip_path: Path, dest_dir: Path) -> Path:
                     if written > _MAX_EXTRACT_BYTES:
                         dst.close()
                         target_path.unlink(missing_ok=True)
-                        return zip_path
+                        zf.close()
+                        zip_path.unlink(missing_ok=True)
+                        raise DccError(
+                            f"Aborted ZIP extraction: exceeded safe size limit ({_MAX_EXTRACT_BYTES:,} B)."
+                        )
                     dst.write(chunk)
+        _verify_file_header(target_path, target_path.suffix)
         zip_path.unlink(missing_ok=True)
         return target_path
-    except Exception:
-        return zip_path
+    except DccError:
+        if target_path is not None:
+            target_path.unlink(missing_ok=True)
+        zip_path.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        if target_path is not None:
+            target_path.unlink(missing_ok=True)
+        zip_path.unlink(missing_ok=True)
+        raise DccError(f"Failed to extract ZIP archive safely: {exc}") from exc
 
 
 class IrcDccClient:
@@ -240,7 +328,7 @@ class IrcDccClient:
         self.identity: Identity = generate_identity()
         self.current_nick: str = self.identity.nick
         self.bound_ip: Optional[str] = None
-        self._connected_target: Optional[Tuple[str, int, bool]] = None
+        self._connected_target: Optional[Tuple[str, int, bool, bool, str]] = None
         self.state: str = "disconnected"  # disconnected | connecting | connected | error
         self.last_error: Optional[str] = None
         self.joined_channels: Set[str] = set()
@@ -288,7 +376,7 @@ class IrcDccClient:
         if self._local_ip_override:
             return self._local_ip_override
         cfg = self._config_getter()
-        iface = str(cfg.get("network_interface") or cfg.get("vpn_adapter_match") or INTERFACE_AUTO_VPN)
+        iface = str(cfg.get("network_interface") or INTERFACE_AUTO_VPN)
         return assert_bind_ip(interface_setting=iface)
 
     def _should_verify_mullvad_exit(self, vpn_ip: Optional[str], cfg: dict) -> bool:
@@ -296,7 +384,7 @@ class IrcDccClient:
             return False
         if not bool(cfg.get("verify_mullvad_exit_ip", True)):
             return False
-        iface = str(cfg.get("network_interface") or cfg.get("vpn_adapter_match") or INTERFACE_AUTO_VPN)
+        iface = str(cfg.get("network_interface") or INTERFACE_AUTO_VPN)
         status = resolve_network_interface(iface)
         return bool(status.adapter_name and "mullvad" in status.adapter_name.lower())
 
@@ -313,10 +401,15 @@ class IrcDccClient:
 
         async with self._connect_lock:
             vpn_ip = self._resolve_bind_ip()
+            use_tls = bool(cfg.get("use_tls", True))
+            verify_tls = bool(cfg.get("verify_tls_cert", False)) if use_tls else False
+            custom_nick = "" if bool(cfg.get("randomize_identity", True)) else _sanitize_custom_nick(str(cfg.get("custom_nick", "")))
             want_target = (
                 str(cfg.get("server", "irc.irchighway.net")).strip().lower(),
                 int(cfg.get("port", 6697)),
-                bool(cfg.get("use_tls", True)),
+                use_tls,
+                verify_tls,
+                custom_nick,
             )
             if (
                 self.state == "connected"
@@ -340,14 +433,14 @@ class IrcDccClient:
         host = str(cfg.get("server", "irc.irchighway.net")).strip()
         port = int(cfg.get("port", 6697))
         use_tls = bool(cfg.get("use_tls", True))
+        verify_tls = bool(cfg.get("verify_tls_cert", False)) if use_tls else False
         randomize_id = bool(cfg.get("randomize_identity", True))
-        custom_nick = re.sub(r"[^A-Za-z0-9_-]", "", str(cfg.get("custom_nick", "")).strip())
-        custom_nick = re.sub(r"^[^A-Za-z]+", "", custom_nick)[:15]
+        custom_nick = "" if randomize_id else _sanitize_custom_nick(str(cfg.get("custom_nick", "")))
 
         self.state = "connecting"
         self.last_error = None
         self.bound_ip = vpn_ip
-        self._connected_target = (host.lower(), port, use_tls)
+        self._connected_target = (host.lower(), port, use_tls, verify_tls, custom_nick)
         self._closing = False
         self._nick_retries = 0
         self._join_errors.clear()
@@ -399,7 +492,10 @@ class IrcDccClient:
             )
         except Exception as exc:
             self.state = "error"
-            self.last_error = f"Connection failed: {exc}"
+            detail = str(exc).strip() or type(exc).__name__
+            if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, ssl.SSLEOFError)):
+                detail = f"{detail} (server dropped connection during handshake — try switching your VPN location)"
+            self.last_error = f"Connection failed: {detail}"
             self._emit_status()
             raise RuntimeError(self.last_error) from exc
 
@@ -421,7 +517,12 @@ class IrcDccClient:
             raise RuntimeError(err) from exc
 
         if self.state != "connected":
-            raise RuntimeError(self.last_error or "Disconnected during IRC registration.")
+            err = self.last_error or "Disconnected during IRC registration."
+            await self._disconnect_unlocked(silent=True)
+            self.state = "error"
+            self.last_error = err
+            self._emit_status()
+            raise RuntimeError(err)
 
     async def _join_channel(self, channel: str) -> None:
         key = channel.lower()
@@ -429,12 +530,15 @@ class IrcDccClient:
         evt = asyncio.Event()
         self._names_events[key] = evt
         self._log("info", f"Joining {channel}...")
-        await self._send_raw(f"JOIN {channel}")
         try:
-            await asyncio.wait_for(evt.wait(), timeout=20)
-        except asyncio.TimeoutError:
-            # Some servers don't send 366 immediately or channel may be delayed
-            self._log("warn", f"Timed out waiting for /NAMES on {channel}; continuing.")
+            await self._send_raw(f"JOIN {channel}")
+            try:
+                await asyncio.wait_for(evt.wait(), timeout=20)
+            except asyncio.TimeoutError:
+                # Some servers don't send 366 immediately or channel may be delayed
+                self._log("warn", f"Timed out waiting for /NAMES on {channel}; continuing.")
+        finally:
+            self._names_events.pop(key, None)
         if key in self._join_errors:
             err = self._join_errors.pop(key)
             raise RuntimeError(err)
@@ -442,6 +546,8 @@ class IrcDccClient:
             settle = max(0.0, float(self._config_getter().get("join_settle_seconds", 6.0)))
             if settle > 0:
                 await asyncio.sleep(settle)
+        if self.state != "connected":
+            raise RuntimeError(self.last_error or "Disconnected while joining channel.")
         self.joined_channels.add(channel)
         self._emit_status()
 
@@ -515,7 +621,10 @@ class IrcDccClient:
         except asyncio.CancelledError:
             return
         except Exception as exc:
-            if self._closing and "APPLICATION_DATA_AFTER_CLOSE_NOTIFY" in str(exc):
+            if self._closing and (
+                isinstance(exc, (OSError, ssl.SSLError))
+                or "APPLICATION_DATA_AFTER_CLOSE_NOTIFY" in str(exc)
+            ):
                 return
             self.last_error = f"IRC socket error: {exc}"
             self._log("error", self.last_error)
@@ -597,6 +706,16 @@ class IrcDccClient:
             self.current_nick = new_nick
             self._log("warn", f"Nickname in use; retrying as {new_nick}.")
             await self._send_raw(f"NICK {new_nick}")
+        elif cmd == "NICK":
+            new_nick = trailing or (args[0] if args else "")
+            if new_nick and sender.lower() == self.current_nick.lower():
+                self.current_nick = new_nick
+                self._emit_status()
+        elif cmd == "PART" and sender.lower() == self.current_nick.lower():
+            parted = args[0] if args else trailing
+            if parted:
+                self.joined_channels = {c for c in self.joined_channels if c.lower() != parted.lower()}
+                self._emit_status()
         elif cmd == "KICK" and len(args) >= 2 and args[1].lower() == self.current_nick.lower():
             kicked_chan = args[0]
             self.joined_channels = {c for c in self.joined_channels if c.lower() != kicked_chan.lower()}
@@ -609,48 +728,54 @@ class IrcDccClient:
             evt = self._names_events.get(chan)
             if evt:
                 evt.set()
-        elif cmd in ("403", "471", "473", "474", "475", "477") and len(args) >= 2:
+        elif cmd in ("403", "405", "470", "471", "473", "474", "475", "476", "477") and len(args) >= 2:
             chan = args[1].lower()
             detail = f"Cannot join {args[1]} ({cmd}): {trailing or ' '.join(args[2:])}"
             self._join_errors[chan] = detail
             self._log("error", detail)
-            self._emit("bot_notice", {"sender": sender or "server", "message": detail, "ts": time.time()})
             evt = self._names_events.get(chan)
             if evt:
                 evt.set()
         elif cmd in ("NOTICE", "PRIVMSG"):
             target = args[0] if args else ""
             if trailing.startswith("\x01") and trailing.endswith("\x01"):
-                ctcp = trailing[1:-1]
-                await self._handle_ctcp(sender, ctcp)
+                if cmd == "PRIVMSG":
+                    ctcp = trailing[1:-1]
+                    await self._handle_ctcp(sender, ctcp)
             else:
                 # Surface private notices / bot messages cleanly
-                if target.lower() == self.current_nick.lower() or cmd == "NOTICE":
+                is_private = target.lower() == self.current_nick.lower()
+                if is_private or cmd == "NOTICE":
                     clean_msg = _strip_mirc_formatting(trailing)
                     if sender and clean_msg:
-                        self._emit(
-                            "bot_notice",
-                            {"sender": sender, "message": clean_msg, "ts": time.time()},
-                        )
                         self._log("notice", f"[{sender}] {clean_msg}")
                         for cb in list(self._notice_callbacks):
                             try:
-                                cb(sender, clean_msg)
+                                cb(sender, clean_msg, is_private)
+                            except TypeError:
+                                try:
+                                    cb(sender, clean_msg)
+                                except Exception:
+                                    pass
                             except Exception:
                                 pass
         elif cmd.isdigit() and 400 <= int(cmd) < 600 and cmd not in ("422", "433"):
             detail = f"IRC error ({cmd}): {trailing or ' '.join(args)}"
             self._log("error", detail)
-            self._emit("bot_notice", {"sender": sender or "server", "message": detail, "ts": time.time()})
             for cb in list(self._notice_callbacks):
                 try:
-                    cb(sender or "server", detail)
+                    cb(sender or "server", detail, True)
+                except TypeError:
+                    try:
+                        cb(sender or "server", detail)
+                    except Exception:
+                        pass
                 except Exception:
                     pass
 
     async def _handle_ctcp(self, sender: str, ctcp: str) -> None:
         upper = ctcp.upper()
-        if upper == "VERSION" or upper.startswith("PING"):
+        if upper == "VERSION" or upper == "PING" or upper.startswith("PING "):
             now = time.monotonic()
             if (now - self._last_ctcp_reply) < _CTCP_MIN_INTERVAL:
                 return
@@ -665,7 +790,7 @@ class IrcDccClient:
                 payload = re.sub(r"[^\x20-\x7e]", "", ctcp[4:].strip())[:32]
                 await self._send_raw(f"NOTICE {safe_sender} :\x01PING {payload}\x01")
             return
-        if upper.startswith("DCC SEND"):
+        if re.match(r"^DCC\s+SEND\b", ctcp, re.IGNORECASE):
             offer = parse_dcc_send(ctcp, sender=sender)
             if offer is None:
                 self._log("warn", f"Ignored unparseable DCC offer from {sender}: {ctcp}")
@@ -789,7 +914,14 @@ class IrcDccClient:
 
                 # Standard 4-byte big-endian cumulative ACK
                 writer.write(struct.pack("!I", received & 0xFFFFFFFF))
-                await writer.drain()
+                try:
+                    await asyncio.wait_for(writer.drain(), timeout=min(5.0, max(0.5, remaining_stall)))
+                except asyncio.TimeoutError as exc:
+                    raise DccError("Transfer stalled while sending ACK.") from exc
+                except (ConnectionResetError, BrokenPipeError, OSError):
+                    if offer.size > 0 and received >= offer.size:
+                        break
+                    raise
 
                 now = time.monotonic()
                 if progress_cb and (now - last_emit >= 0.25 or (offer.size and received >= offer.size)):
@@ -853,9 +985,9 @@ class BookFetcherEngine:
         self._queue_event: Optional[asyncio.Event] = None
         self._current_download_id: Optional[int] = None
         self._current_cancel_event: Optional[asyncio.Event] = None
-        self._cancelled_ids: Set[int] = set()
         self._cooldown_remaining: int = 0
         self._pending_download_ids: List[int] = []
+        self._download_fallbacks: Dict[int, List[dict]] = {}
 
     def cancel_search(self) -> None:
         if self._search_cancel_event is not None:
@@ -873,6 +1005,7 @@ class BookFetcherEngine:
         if self._current_cancel_event is not None:
             self._current_cancel_event.set()
         self._pending_download_ids.clear()
+        self._download_fallbacks.clear()
         if self._queue_task is not None and not self._queue_task.done():
             self._queue_task.cancel()
             try:
@@ -930,19 +1063,28 @@ class BookFetcherEngine:
                 r"\b(?:" + "|".join(re.escape(p) for p in _no_match_phrases) + r")\b",
                 re.IGNORECASE,
             )
+            _positive_match_re = re.compile(r"\b(?:returned|found)\s+[1-9]\d*\s+(?:match|result)", re.IGNORECASE)
+            _quoted_query_re = re.compile(r'\bfor\s+(?:"[^"]*"|\'[^\']*\')', re.IGNORECASE)
 
-            def on_notice(sender: str, msg: str) -> None:
+            def on_notice(sender: str, msg: str, is_private: bool = True) -> None:
                 nonlocal bot_replied, no_results_msg
                 s_low = (sender or "").lower()
-                is_bot = s_low not in ("chanserv", "nickserv", "operserv", "server", "") and "." not in s_low
-                if is_bot:
+                is_bot = s_low not in ("chanserv", "nickserv", "operserv", "x", "server", "") and "." not in s_low
+                if is_bot and is_private:
                     bot_replied = True
-                self._set_search_state(notice=f"[{sender}] {msg}")
-                if s_low.startswith("search") and _no_match_re.search(msg):
+                if is_private or s_low.startswith("search"):
+                    self._set_search_state(notice=f"[{sender}] {msg}")
+                if (
+                    is_private
+                    and s_low.startswith("search")
+                    and "sending results" not in msg.lower()
+                    and not _positive_match_re.search(msg)
+                    and _no_match_re.search(_quoted_query_re.sub("", msg))
+                ):
                     no_results_msg = f"[{sender}] {msg}"
                     no_results_evt.set()
 
-            self.irc.add_notice_callback(on_notice)
+            notice_registered = False
             try:
                 async with self._io_lock:
                     if cancel_evt.is_set():
@@ -951,8 +1093,10 @@ class BookFetcherEngine:
                     self._set_search_state(stage="connecting")
                     bind_ip = await self.irc.ensure_connected(channel)
 
-                    # 2. Dispatch @search
+                    # 2. Register notice handler inside _io_lock right before @search (no stale notices)
                     self.irc.drain_dcc_queue()
+                    self.irc.add_notice_callback(on_notice)
+                    notice_registered = True
                     self._set_search_state(stage="searching")
                     await self.irc.send_privmsg(channel, f"{search_prefix} {query}")
                     self._emit("log", {"level": "info", "message": f"Sent {search_prefix} {query} to {channel}", "ts": time.time()})
@@ -990,11 +1134,24 @@ class BookFetcherEngine:
                             remaining = deadline - time.monotonic()
                             if remaining <= 0:
                                 raise asyncio.TimeoutError("Timed out waiting for DCC offer from bot.")
+                            t_offer = asyncio.create_task(
+                                self.irc.wait_for_dcc_offer(timeout=min(remaining, 1.0), cancel_event=cancel_evt)
+                            )
+                            t_no_res = asyncio.create_task(no_results_evt.wait())
+                            t_cancel = asyncio.create_task(cancel_evt.wait())
+                            done, pending = await asyncio.wait(
+                                {t_offer, t_no_res, t_cancel},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            for p in pending:
+                                p.cancel()
+                            await asyncio.gather(*pending, return_exceptions=True)
+                            if t_cancel in done or cancel_evt.is_set():
+                                raise asyncio.CancelledError("Search cancelled by user.")
+                            if t_no_res in done or no_results_evt.is_set():
+                                continue
                             try:
-                                candidate = await self.irc.wait_for_dcc_offer(
-                                    timeout=min(remaining, 1.0),
-                                    cancel_event=cancel_evt,
-                                )
+                                candidate = t_offer.result()
                             except asyncio.TimeoutError:
                                 continue
                             if not candidate.filename.lower().endswith((".zip", ".txt")):
@@ -1021,10 +1178,13 @@ class BookFetcherEngine:
                         )
                         assert isinstance(payload, bytes)
 
-                        # 5. Extract & parse
+                        # 5. Extract & parse off the event loop
                         self._set_search_state(stage="parsing")
-                        text = extract_text_from_archive(payload, offer.filename)
-                        parsed = [e.to_dict() for e in parse_search_results(text, channel=channel)]
+                        text = await asyncio.to_thread(extract_text_from_archive, payload, offer.filename)
+                        parsed = [
+                            e.to_dict()
+                            for e in await asyncio.to_thread(parse_search_results, text, channel)
+                        ]
 
                         # If a non-Search bot (e.g. Oatmeal on #bookz) sent a 0-entry file first, keep waiting
                         is_search_bot = (offer.sender or "").lower().startswith("search")
@@ -1045,6 +1205,7 @@ class BookFetcherEngine:
                         break
 
                 saved = self.store.save_search_entries(search_id, parsed)
+                self.store.prune_old_searches(30)
 
                 self._set_search_state(
                     active=False,
@@ -1068,7 +1229,8 @@ class BookFetcherEngine:
                 raise
             finally:
                 self._search_cancel_event = None
-                self.irc.remove_notice_callback(on_notice)
+                if notice_registered:
+                    self.irc.remove_notice_callback(on_notice)
 
     def enqueue_downloads(self, items: List[dict]) -> List[dict]:
         created: List[dict] = []
@@ -1076,6 +1238,20 @@ class BookFetcherEngine:
             if not item.get("raw_trigger") or not item.get("bot"):
                 continue
             row = self.store.create_download(item)
+            raw_alts = item.get("alt_entries")
+            if isinstance(raw_alts, list) and raw_alts:
+                cleaned_alts = [
+                    {
+                        "raw_trigger": a["raw_trigger"],
+                        "bot": a["bot"],
+                        "filename": a.get("filename") or item["filename"],
+                        "size_bytes": int(a.get("size_bytes") or 0),
+                    }
+                    for a in raw_alts
+                    if isinstance(a, dict) and a.get("raw_trigger") and a.get("bot")
+                ]
+                if cleaned_alts:
+                    self._download_fallbacks[row["id"]] = cleaned_alts
             created.append(row)
             self._pending_download_ids.append(row["id"])
         self._emit("downloads_updated", {"downloads": self.store.list_downloads(), "cooldown_remaining": self._cooldown_remaining})
@@ -1087,11 +1263,12 @@ class BookFetcherEngine:
     def cancel_download(self, download_id: int) -> bool:
         if download_id in self._pending_download_ids:
             self._pending_download_ids.remove(download_id)
+            self._download_fallbacks.pop(download_id, None)
             self.store.update_download(download_id, status="cancelled", error="Cancelled by user.")
             self._emit("downloads_updated", {"downloads": self.store.list_downloads(), "cooldown_remaining": self._cooldown_remaining})
             return True
         if self._current_download_id == download_id and self._current_cancel_event is not None:
-            self._cancelled_ids.add(download_id)
+            self._download_fallbacks.pop(download_id, None)
             self._current_cancel_event.set()
             return True
         return False
@@ -1131,33 +1308,60 @@ class BookFetcherEngine:
                     if not self._pending_download_ids:
                         break
                     self._cooldown_remaining = rem
-                    self._emit(
-                        "downloads_updated",
-                        {"downloads": self.store.list_downloads(), "cooldown_remaining": rem},
-                    )
+                    self._emit("cooldown_tick", {"cooldown_remaining": rem})
                     await asyncio.sleep(1)
                 self._cooldown_remaining = 0
-                self._emit(
-                    "downloads_updated",
-                    {"downloads": self.store.list_downloads(), "cooldown_remaining": 0},
-                )
+                self._emit("cooldown_tick", {"cooldown_remaining": 0})
 
     async def _process_single_download(self, row: dict) -> None:
         download_id = row["id"]
         cfg = self._config_getter()
         channel = str(row.get("channel") or cfg.get("channel") or "#ebooks").strip()
-        download_dir = Path(str(cfg.get("download_dir", str(Path.home() / "Downloads" / "Books"))))
+        dl_dir_raw = str(cfg.get("download_dir") or "").strip() or str(Path.home() / "Downloads" / "Books")
+        download_dir = Path(dl_dir_raw)
         queue_wait_timeout = float(cfg.get("queue_wait_timeout_seconds", 180))
         stall_timeout = float(cfg.get("transfer_stall_timeout_seconds", 30))
         auto_extract = bool(cfg.get("auto_extract_book_zips", True))
+        auto_fallback = bool(cfg.get("auto_fallback_alt_bots", True))
+        clean_names = bool(cfg.get("clean_saved_filenames", False))
+        org_author = bool(cfg.get("organize_by_author", False))
+        track_history = bool(cfg.get("track_download_history", True))
+
+        alt_list = self._download_fallbacks.pop(download_id, [])
+        if not alt_list and row.get("alt_entries_json"):
+            try:
+                decoded = json.loads(str(row["alt_entries_json"]))
+                if isinstance(decoded, list):
+                    alt_list = [
+                        {
+                            "raw_trigger": a["raw_trigger"],
+                            "bot": a["bot"],
+                            "filename": a.get("filename") or row["filename"],
+                            "size_bytes": int(a.get("size_bytes") or 0),
+                        }
+                        for a in decoded
+                        if isinstance(a, dict) and a.get("raw_trigger") and a.get("bot")
+                    ]
+            except Exception:
+                alt_list = []
+        attempts: List[dict] = [
+            {
+                "bot": row["bot"],
+                "raw_trigger": row["raw_trigger"],
+                "filename": row["filename"],
+                "size_bytes": int(row.get("total_bytes") or 0),
+            }
+        ]
+        if auto_fallback and alt_list:
+            attempts.extend(alt_list)
 
         cancel_evt = asyncio.Event()
         self._current_download_id = download_id
         self._current_cancel_event = cancel_evt
-        part_path: Optional[Path] = None
+        active_bot = attempts[0]["bot"]
 
-        def on_notice(sender: str, msg: str) -> None:
-            if sender.lower() == row["bot"].lower() or row["bot"].lower() in msg.lower():
+        def on_notice(sender: str, msg: str, _is_private: bool = True) -> None:
+            if sender.lower() == active_bot.lower() or active_bot.lower() in msg.lower():
                 self.store.update_download(download_id, notice=f"[{sender}] {msg}")
                 self._emit(
                     "downloads_updated",
@@ -1165,96 +1369,224 @@ class BookFetcherEngine:
                 )
 
         self.irc.add_notice_callback(on_notice)
+        prev_bot = ""
+        last_err = ""
         try:
-            async with self._io_lock:
-                if cancel_evt.is_set():
-                    raise asyncio.CancelledError("Download cancelled.")
-                self.store.update_download(download_id, status="requesting", error=None)
-                self._emit("downloads_updated", {"downloads": self.store.list_downloads(), "cooldown_remaining": 0})
+            for idx, attempt in enumerate(attempts):
+                active_bot = attempt["bot"]
+                part_path: Optional[Path] = None
+                try:
+                    if idx > 0:
+                        if cancel_evt.is_set():
+                            raise asyncio.CancelledError("Download cancelled.")
+                        self.store.update_download(
+                            download_id,
+                            bot=attempt["bot"],
+                            raw_trigger=attempt["raw_trigger"],
+                            filename=attempt["filename"],
+                            status="requesting",
+                            progress_bytes=0,
+                            total_bytes=int(attempt.get("size_bytes") or 0),
+                            error=None,
+                            notice=f"Fallback {idx}/{len(attempts) - 1}: trying {attempt['bot']}…",
+                        )
+                        self._emit(
+                            "downloads_updated",
+                            {"downloads": self.store.list_downloads(), "cooldown_remaining": 0},
+                        )
+                        self._emit(
+                            "log",
+                            {
+                                "level": "warn",
+                                "message": (
+                                    f"Bot {prev_bot} failed ({last_err}); falling back to "
+                                    f"{attempt['bot']} ({idx}/{len(attempts) - 1})..."
+                                ),
+                                "ts": time.time(),
+                            },
+                        )
+                        pause = 0.0 if self.irc._allow_loopback_for_tests else 3.0
+                        if pause > 0:
+                            waited = 0.0
+                            while waited < pause:
+                                if cancel_evt.is_set():
+                                    raise asyncio.CancelledError("Download cancelled.")
+                                await asyncio.sleep(min(0.25, pause - waited))
+                                waited += 0.25
 
-                bind_ip = await self.irc.ensure_connected(channel)
-                self.irc.drain_dcc_queue()
-                await self.irc.send_privmsg(channel, row["raw_trigger"])
-                self.store.update_download(download_id, status="waiting_bot")
-                self._emit("downloads_updated", {"downloads": self.store.list_downloads(), "cooldown_remaining": 0})
+                    async with self._io_lock:
+                        if cancel_evt.is_set():
+                            raise asyncio.CancelledError("Download cancelled.")
+                        self.store.update_download(download_id, status="requesting", error=None)
+                        self._emit(
+                            "downloads_updated",
+                            {"downloads": self.store.list_downloads(), "cooldown_remaining": 0},
+                        )
 
-                offer = await self.irc.wait_for_dcc_offer(
-                    timeout=queue_wait_timeout,
-                    sender_filter=None,  # some bots serve via a helper nick
-                    cancel_event=cancel_evt,
-                )
+                        bind_ip = await self.irc.ensure_connected(channel)
+                        self.irc.drain_dcc_queue()
+                        await self.irc.send_privmsg(channel, attempt["raw_trigger"])
+                        self.store.update_download(download_id, status="waiting_bot")
+                        self._emit(
+                            "downloads_updated",
+                            {"downloads": self.store.list_downloads(), "cooldown_remaining": 0},
+                        )
 
-                _reject_dangerous_extension(offer.filename or row["filename"])
-                download_dir.mkdir(parents=True, exist_ok=True)
-                final_path = unique_dest_path(download_dir, offer.filename or row["filename"])
-                if final_path.resolve().parent != download_dir.resolve():
-                    raise DccError("Rejected unsafe destination path from bot filename.")
-                part_path = final_path.with_suffix(final_path.suffix + ".part")
-                # Fresh VPN check immediately before opening outbound DCC socket
-                bind_ip = self.irc._resolve_bind_ip()
+                        dl_deadline = time.monotonic() + queue_wait_timeout
+                        offer = None
+                        while offer is None:
+                            rem = dl_deadline - time.monotonic()
+                            if rem <= 0:
+                                raise asyncio.TimeoutError("Timed out waiting for DCC offer from bot.")
+                            candidate = await self.irc.wait_for_dcc_offer(
+                                timeout=rem,
+                                sender_filter=None,  # some bots serve via a helper nick
+                                cancel_event=cancel_evt,
+                            )
+                            snd_low = (candidate.sender or "").lower()
+                            fn_low = (candidate.filename or "").lower()
+                            if snd_low.startswith("search") or "results_for" in fn_low:
+                                self._emit(
+                                    "log",
+                                    {
+                                        "level": "warn",
+                                        "message": f"Ignored stray search-list DCC from {candidate.sender}: {candidate.filename}",
+                                        "ts": time.time(),
+                                    },
+                                )
+                                continue
+                            offer = candidate
 
-                self.store.update_download(
-                    download_id,
-                    status="downloading",
-                    total_bytes=offer.size,
-                    progress_bytes=0,
-                )
-                self._emit("downloads_updated", {"downloads": self.store.list_downloads(), "cooldown_remaining": 0})
+                        _reject_dangerous_extension(offer.filename or attempt["filename"])
+                        target_dir = _resolve_output_dir(download_dir, str(row.get("author") or ""), org_author)
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        final_path = unique_dest_path(target_dir, offer.filename or attempt["filename"])
+                        if final_path.resolve().parent != target_dir.resolve():
+                            raise DccError("Rejected unsafe destination path from bot filename.")
+                        part_path = final_path.with_name(final_path.name + ".part")
+                        # Fresh VPN check immediately before opening outbound DCC socket
+                        bind_ip = self.irc._resolve_bind_ip()
 
-                def on_progress(received: int, total: int, bps: float) -> None:
-                    self.store.update_download(
-                        download_id,
-                        progress_bytes=received,
-                        total_bytes=total or received,
-                    )
+                        self.store.update_download(
+                            download_id,
+                            status="downloading",
+                            total_bytes=offer.size,
+                            progress_bytes=0,
+                        )
+                        self._emit(
+                            "downloads_updated",
+                            {"downloads": self.store.list_downloads(), "cooldown_remaining": 0},
+                        )
+
+                        def on_progress(received: int, total: int, bps: float) -> None:
+                            self.store.update_download_progress(
+                                download_id,
+                                received,
+                                total or received,
+                            )
+                            self._emit(
+                                "download_progress",
+                                {
+                                    "id": download_id,
+                                    "progress_bytes": received,
+                                    "total_bytes": total,
+                                    "speed_bps": int(bps),
+                                },
+                            )
+
+                        await self.irc.receive_dcc(
+                            offer,
+                            bind_ip=bind_ip,
+                            dest_path=part_path,
+                            stall_timeout=stall_timeout,
+                            max_bytes=_MAX_BOOK_DCC_BYTES,
+                            progress_cb=on_progress,
+                            cancel_event=cancel_evt,
+                        )
+
+                        _verify_file_header(part_path, final_path.suffix)
+                        part_path.replace(final_path)
+                        part_path = None
+
+                        if final_path.suffix.lower() == ".zip":
+                            if auto_extract:
+                                final_path = await asyncio.to_thread(_maybe_extract_single_book_zip, final_path, target_dir)
+                            else:
+                                await asyncio.to_thread(_validate_book_zip_safety, final_path)
+
+                        if clean_names and row.get("title"):
+                            desired_name = _build_clean_filename(
+                                str(row["title"]),
+                                str(row.get("author") or ""),
+                                final_path.suffix,
+                            )
+                            if desired_name.lower() != final_path.name.lower():
+                                desired = unique_dest_path(target_dir, desired_name)
+                                if desired.resolve().parent == target_dir.resolve():
+                                    final_path.replace(desired)
+                                    final_path = desired
+
+                        final_size = final_path.stat().st_size
+                        self.store.update_download(
+                            download_id,
+                            status="done",
+                            progress_bytes=final_size,
+                            total_bytes=final_size,
+                            output_path=str(final_path),
+                            error=None,
+                        )
+                        if track_history:
+                            self.store.record_download_history(
+                                _make_dedupe_key(
+                                    str(row.get("author") or ""),
+                                    str(row.get("title") or ""),
+                                    str(row.get("format") or "OTHER"),
+                                ),
+                                str(row.get("title") or ""),
+                                str(row.get("author") or ""),
+                                str(row.get("format") or "OTHER"),
+                                final_path.name,
+                            )
+                        self._emit("log", {"level": "info", "message": f"Saved {final_path.name}", "ts": time.time()})
+                        return
+                except asyncio.CancelledError:
+                    if part_path and part_path.exists():
+                        part_path.unlink(missing_ok=True)
+                    self.store.update_download(download_id, status="cancelled", error="Cancelled by user.")
+                    return
+                except VpnGateError as exc:
+                    if part_path and part_path.exists():
+                        part_path.unlink(missing_ok=True)
+                    self.store.update_download(download_id, status="failed", error=str(exc))
                     self._emit(
-                        "download_progress",
-                        {
-                            "id": download_id,
-                            "progress_bytes": received,
-                            "total_bytes": total,
-                            "speed_bps": int(bps),
-                        },
+                        "log",
+                        {"level": "error", "message": f"Download failed ({row['title']}): {exc}", "ts": time.time()},
                     )
-
-                await self.irc.receive_dcc(
-                    offer,
-                    bind_ip=bind_ip,
-                    dest_path=part_path,
-                    stall_timeout=stall_timeout,
-                    max_bytes=_MAX_BOOK_DCC_BYTES,
-                    progress_cb=on_progress,
-                    cancel_event=cancel_evt,
-                )
-
-                _verify_file_header(part_path, final_path.suffix)
-                part_path.replace(final_path)
-                part_path = None
-
-                if auto_extract and final_path.suffix.lower() == ".zip":
-                    final_path = _maybe_extract_single_book_zip(final_path, download_dir)
-
-                self.store.update_download(
-                    download_id,
-                    status="done",
-                    progress_bytes=final_path.stat().st_size,
-                    total_bytes=final_path.stat().st_size,
-                    output_path=str(final_path),
-                    error=None,
-                )
-                self._emit("log", {"level": "info", "message": f"Saved {final_path.name}", "ts": time.time()})
-        except asyncio.CancelledError:
-            if part_path and part_path.exists():
-                part_path.unlink(missing_ok=True)
-            self.store.update_download(download_id, status="cancelled", error="Cancelled by user.")
-        except Exception as exc:
-            if part_path and part_path.exists():
-                part_path.unlink(missing_ok=True)
-            self.store.update_download(download_id, status="failed", error=str(exc))
-            self._emit("log", {"level": "error", "message": f"Download failed ({row['title']}): {exc}", "ts": time.time()})
+                    return
+                except Exception as exc:
+                    if part_path and part_path.exists():
+                        part_path.unlink(missing_ok=True)
+                    part_path = None
+                    if cancel_evt.is_set():
+                        self.store.update_download(download_id, status="cancelled", error="Cancelled by user.")
+                        return
+                    if idx + 1 < len(attempts):
+                        prev_bot = attempt["bot"]
+                        last_err = str(exc)
+                        continue
+                    err_text = (
+                        f"All {len(attempts)} bots failed. Last error ({attempt['bot']}): {exc}"
+                        if len(attempts) > 1
+                        else str(exc)
+                    )
+                    self.store.update_download(download_id, status="failed", error=err_text)
+                    self._emit(
+                        "log",
+                        {"level": "error", "message": f"Download failed ({row['title']}): {err_text}", "ts": time.time()},
+                    )
+                    return
         finally:
             self.irc.remove_notice_callback(on_notice)
-            self._cancelled_ids.discard(download_id)
             self._current_download_id = None
             self._current_cancel_event = None
             self._emit(

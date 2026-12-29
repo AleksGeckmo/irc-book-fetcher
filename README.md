@@ -53,11 +53,18 @@ If you've never used IRC before, **think of IRC book channels like a Discord ser
 > [!NOTE]
 > Because `IRCBookFetcher.exe` is unsigned, Windows SmartScreen may show a *"Windows protected your PC"* prompt (`More info → Run anyway`). Every release executable is built transparently from tagged commits via [`.github/workflows/build.yml`](.github/workflows/build.yml) — or you can run directly from source below.
 
+### Updating
+
+- Settings, saved channels, and history are stored in **`%LOCALAPPDATA%\IRCBookFetcher`**, so downloading a newer `IRCBookFetcher.exe` and replacing your old copy keeps everything intact (existing files next to the `.exe` migrate automatically on first launch).
+- Want everything in one folder? Toggle **Portable Mode** in **Settings** (it migrates your data automatically and explains the trade-offs).
+- The app checks GitHub Releases once on launch over your bound VPN interface (toggleable in **Settings**) and shows a clickable button in the bottom-left corner with **What's Changed** notes and a direct `.exe` download button.
+
 ### Works Out of the Box
 
 Pre-configured with **IRCHighWay `#ebooks`** and **Undernet `#bookz`**. You can also add any other trigger-bot IRC channel or network using **Channels…**.
 
-- Groups duplicate copies across bots so you can switch to an alternate bot with a right-click if one is offline or busy.
+- Groups duplicate copies across bots and automatically falls back to alternate bots if the primary one is offline or busy (toggleable in **Settings**). Right-click any row to switch bots manually or deprioritize broken/Reverse-DCC-only bots.
+- **Toggleable quality-of-life options:** Marks previously downloaded books with `✓` using a local log (survives **Clear Finished**, zero disk scanning), offers a 1-click button to retry searches on your alternate saved channel, supports clean `Author - Title.ext` filenames and optional `Author/` subfolders, flashes the taskbar when a queue finishes, and includes a SHA-256 verifier in the Update dialog.
 - Downloads one book at a time with a polite cooldown between requests.
 - Includes **Light & Dark themes** (toggle anytime from the top-right corner).
 - Saves files to `Downloads\Books` by default (changeable in **Settings**).

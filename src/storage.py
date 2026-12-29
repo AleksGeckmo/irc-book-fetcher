@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 
 def _utc_now() -> str:
@@ -15,19 +16,33 @@ def _utc_now() -> str:
 
 class CatalogStore:
     def __init__(self, db_path: str | Path) -> None:
+        self._is_memory = str(db_path) == ":memory:"
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self._is_memory:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn = sqlite3.connect(":memory:" if self._is_memory else str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self.init_db()
 
     def close(self) -> None:
         with self._lock:
+            if not self._is_memory:
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                    self._conn.execute("PRAGMA incremental_vacuum;")
+                except Exception:
+                    pass
             self._conn.close()
+
+    def checkpoint(self) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
 
     def init_db(self) -> None:
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(
@@ -77,12 +92,31 @@ class CatalogStore:
                     output_path TEXT,
                     error TEXT,
                     notice TEXT,
+                    alt_entries_json TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS download_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dedupe_key TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    format TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    downloaded_at TEXT NOT NULL
+                );
                 """
             )
+            cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(downloads)").fetchall()}
+            if "alt_entries_json" not in cols:
+                self._conn.execute("ALTER TABLE downloads ADD COLUMN alt_entries_json TEXT;")
             self._conn.commit()
+            if not self._is_memory:
+                cur_av = self._conn.execute("PRAGMA auto_vacuum;").fetchone()
+                if cur_av is not None and int(cur_av[0]) != 2:
+                    self._conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
+                    self._conn.execute("VACUUM;")
 
     def create_search(self, query: str, channel: str, status: str = "running") -> int:
         with self._lock:
@@ -165,7 +199,46 @@ class CatalogStore:
         with self._lock:
             cur = self._conn.execute("DELETE FROM searches WHERE id=?", (search_id,))
             self._conn.commit()
+            try:
+                self._conn.execute("PRAGMA incremental_vacuum;")
+            except Exception:
+                pass
             return cur.rowcount > 0
+
+    def clear_all_searches(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM searches")
+            self._conn.commit()
+            try:
+                self._conn.execute("PRAGMA incremental_vacuum;")
+            except Exception:
+                pass
+            return cur.rowcount
+
+    def count_searches(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS cnt FROM searches").fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def prune_old_searches(self, keep: int = 30) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM searches WHERE id NOT IN ("
+                "SELECT id FROM searches ORDER BY id DESC LIMIT ?"
+                ")",
+                (max(1, int(keep)),),
+            )
+            self._conn.commit()
+            return cur.rowcount
+
+    def mark_interrupted_searches(self) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE searches SET status='failed', error='Previous session closed' "
+                "WHERE status='running'"
+            )
+            self._conn.commit()
+            return cur.rowcount
 
     def get_search_entries(self, search_id: int) -> List[dict]:
         with self._lock:
@@ -177,14 +250,17 @@ class CatalogStore:
 
     def create_download(self, item: Dict[str, Any]) -> dict:
         now = _utc_now()
+        raw_alts = item.get("alt_entries")
+        alt_json = json.dumps(raw_alts) if isinstance(raw_alts, list) and raw_alts else item.get("alt_entries_json")
+        total_sz = int(item.get("size_bytes") or item.get("total_bytes") or 0)
         with self._lock:
             cur = self._conn.execute(
                 """
                 INSERT INTO downloads (
                     entry_id, raw_trigger, bot, channel, title, author, format,
                     filename, status, progress_bytes, total_bytes, output_path,
-                    error, notice, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, NULL, NULL, NULL, ?, ?)
+                    error, notice, alt_entries_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, NULL, NULL, NULL, ?, ?, ?)
                 """,
                 (
                     item.get("entry_id"),
@@ -195,7 +271,8 @@ class CatalogStore:
                     item.get("author") or "Unknown",
                     item.get("format") or "OTHER",
                     item["filename"],
-                    int(item.get("size_bytes") or 0),
+                    total_sz,
+                    alt_json,
                     now,
                     now,
                 ),
@@ -205,6 +282,14 @@ class CatalogStore:
                 "SELECT * FROM downloads WHERE id=?", (int(cur.lastrowid),)
             ).fetchone()
             return dict(row)
+
+    def update_download_progress(self, download_id: int, progress_bytes: int, total_bytes: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE downloads SET progress_bytes=?, total_bytes=?, updated_at=? WHERE id=?",
+                (int(progress_bytes), int(total_bytes), _utc_now(), download_id),
+            )
+            self._conn.commit()
 
     def update_download(self, download_id: int, **fields: Any) -> Optional[dict]:
         if not fields:
@@ -216,8 +301,13 @@ class CatalogStore:
             "output_path",
             "error",
             "notice",
+            "bot",
+            "raw_trigger",
+            "filename",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return self.get_download(download_id)
         updates["updated_at"] = _utc_now()
         cols = ", ".join(f"{k}=?" for k in updates.keys())
         vals = list(updates.values()) + [download_id]
@@ -260,5 +350,30 @@ class CatalogStore:
                 "WHERE status IN ('queued', 'requesting', 'waiting_bot', 'downloading')",
                 (_utc_now(),),
             )
+            self._conn.commit()
+            return cur.rowcount
+
+    def record_download_history(
+        self, dedupe_key: str, title: str, author: str, fmt: str, filename: str
+    ) -> None:
+        if not dedupe_key:
+            return
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO download_history "
+                "(dedupe_key, title, author, format, filename, downloaded_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (dedupe_key, title, author, fmt, filename, _utc_now()),
+            )
+            self._conn.commit()
+
+    def get_downloaded_keys(self) -> Set[str]:
+        with self._lock:
+            cur = self._conn.execute("SELECT dedupe_key FROM download_history")
+            return {str(r["dedupe_key"]) for r in cur.fetchall()}
+
+    def clear_download_history(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM download_history")
             self._conn.commit()
             return cur.rowcount

@@ -138,9 +138,6 @@ def generate_nick(rng: random.Random | None = None) -> str:
         nick = f"{adj}{noun}{digits}"
         if len(nick) <= 12 and _VALID_NICK_RE.match(nick):
             return nick
-        trimmed = f"{adj[:5]}{noun[:5]}{digits}"
-        if len(trimmed) <= 12 and _VALID_NICK_RE.match(trimmed):
-            return trimmed
     return f"Reader{r.randint(100, 999)}"
 
 

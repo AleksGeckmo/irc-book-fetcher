@@ -6,7 +6,7 @@ import asyncio
 import io
 import ipaddress
 from pathlib import Path
-import struct
+import random
 import sys
 import tempfile
 import unittest
@@ -24,21 +24,23 @@ from irc_dcc import (
     DccError,
     IrcDccClient,
     _is_disallowed_dcc_ip,
+    _maybe_extract_single_book_zip,
     _reject_dangerous_extension,
     _sanitize_channel,
+    _sanitize_custom_nick,
     _strip_irc_ctrl,
     _strip_mirc_formatting,
+    _validate_book_zip_safety,
     parse_dcc_send,
     sanitize_filename,
 )
-from parser import deduplicate_entries, extract_text_from_archive, parse_search_results
+from parser import deduplicate_entries, extract_text_from_archive, parse_search_results, parse_trigger_line
 from storage import CatalogStore
 from vpn_gate import (
     INTERFACE_ANY,
     INTERFACE_AUTO_VPN,
     VpnGateError,
     match_network_interface,
-    match_vpn_adapter,
     verify_mullvad_exit_ip,
 )
 
@@ -58,7 +60,7 @@ class TestVpnGate(unittest.TestCase):
             {"name": "Tailscale", "ipv4": "100.64.0.10"},
             {"name": "Mullvad", "ipv4": "10.64.12.34"},
         ]
-        st = match_vpn_adapter(adapters, "mullvad")
+        st = match_network_interface(adapters, "mullvad")
         self.assertTrue(st.connected)
         self.assertEqual(st.adapter_name, "Mullvad")
         self.assertEqual(st.ipv4, "10.64.12.34")
@@ -68,10 +70,23 @@ class TestVpnGate(unittest.TestCase):
             {"name": "Ethernet 2", "ipv4": "192.168.1.82"},
             {"name": "Tailscale", "ipv4": "100.64.0.10"},
         ]
-        st = match_vpn_adapter(adapters, "mullvad")
+        st = match_network_interface(adapters, "mullvad")
         self.assertFalse(st.connected)
         self.assertIsNone(st.ipv4)
         self.assertIn("mullvad", (st.error or "").lower())
+
+    def test_exact_interface_lock_rejects_substring_match(self) -> None:
+        adapters = [
+            {"name": "Local Area Connection", "ipv4": "192.168.1.50"},
+            {"name": "Ethernet", "ipv4": "192.168.1.51"},
+        ]
+        st = match_network_interface(adapters, "Local")
+        self.assertFalse(st.connected)
+        self.assertIsNone(st.ipv4)
+        # "none" must NEVER silently disable VPN lock
+        st_none = match_network_interface(adapters, "none")
+        self.assertFalse(st_none.connected)
+        self.assertEqual(st_none.mode, "bound")
 
     def test_verify_mullvad_exit_ip_passes_and_blocks_leak(self) -> None:
         with patch(
@@ -131,7 +146,7 @@ class TestVpnGate(unittest.TestCase):
     def test_auto_vpn_ignores_teredo_isatap_and_matches_wg_tun(self) -> None:
         windows_noise = [
             {"name": "Ethernet", "ipv4": "192.168.1.10"},
-            {"name": "Teredo Tunneling Pseudo-Interface", "ipv4": "2001:0:1::1"},
+            {"name": "Teredo Tunneling Pseudo-Interface", "ipv4": "198.51.100.4"},
             {"name": "Microsoft ISATAP Adapter", "ipv4": "198.51.100.5"},
             {"name": "6to4 Adapter", "ipv4": "198.51.100.6"},
             {"name": "Tailscale", "ipv4": "100.64.0.10"},
@@ -149,6 +164,7 @@ class TestVpnGate(unittest.TestCase):
             "Wintun Userspace Tunnel",
             "SurfsharkWireguard",
             "CloudflareWARP",
+            "Cloudflare WARP",
             "ExpressVPN TAP Adapter",
             "Work VPN",
         ):
@@ -171,42 +187,49 @@ class TestVpnGate(unittest.TestCase):
 class TestIrcErrorNumerics(unittest.TestCase):
     def test_404_error_numeric_surfaces_notice(self) -> None:
         events: list[tuple[str, dict]] = []
+        cb_msgs: list[tuple[str, str]] = []
         client = IrcDccClient(
             config_getter=lambda: {},
             emit=lambda ev, data: events.append((ev, data)),
             allow_loopback_for_tests=True,
         )
+        client.add_notice_callback(lambda s, m, *_a: cb_msgs.append((s, m)))
         asyncio.run(client._handle_line(":irc.test 404 MyNick #ebooks :Cannot send to channel"))
-        notices = [d for ev, d in events if ev == "bot_notice"]
-        self.assertEqual(len(notices), 1)
-        self.assertIn("404", notices[0]["message"])
-        self.assertIn("Cannot send to channel", notices[0]["message"])
+        logs = [d for ev, d in events if ev == "log"]
+        self.assertEqual(len(logs), 1)
+        self.assertIn("404", logs[0]["message"])
+        self.assertIn("Cannot send to channel", logs[0]["message"])
+        self.assertEqual(len(cb_msgs), 1)
+        self.assertIn("404", cb_msgs[0][1])
 
     def test_custom_nick_sanitizes_leading_digits_and_target_reconnects(self) -> None:
+        # Test production _sanitize_custom_nick directly (no self-testing mock)
+        self.assertEqual(_sanitize_custom_nick("123-MyNick!"), "MyNick")
+        self.assertEqual(_sanitize_custom_nick("999_VeryLongNicknameHere"), "VeryLongNick")
+
         async def _run() -> None:
-            cfg = {"server": "127.0.0.1", "port": 6667, "use_tls": False, "randomize_identity": False, "custom_nick": "123-MyNick!"}
+            cfg = {"server": "127.0.0.1", "port": 6667, "use_tls": False, "verify_tls_cert": False, "randomize_identity": False, "custom_nick": "123-MyNick!"}
             client = IrcDccClient(
                 config_getter=lambda: cfg,
                 emit=lambda _ev, _d: None,
                 allow_loopback_for_tests=True,
                 local_ip_override="127.0.0.1",
             )
-            seen_targets: list[tuple[str, int, bool]] = []
+            seen_targets: list[tuple] = []
 
             class _FakeWriter:
                 def is_closing(self) -> bool:
                     return False
 
             async def _fake_connect(vpn_ip, c):
-                client._connected_target = (c["server"].lower(), int(c["port"]), bool(c["use_tls"]))
+                use_tls = bool(c["use_tls"])
+                verify_tls = bool(c.get("verify_tls_cert", False)) if use_tls else False
+                nick = "" if bool(c.get("randomize_identity", True)) else _sanitize_custom_nick(str(c.get("custom_nick", "")))
+                client._connected_target = (c["server"].lower(), int(c["port"]), use_tls, verify_tls, nick)
                 client.bound_ip = vpn_ip
                 client.state = "connected"
                 client._writer = _FakeWriter()  # type: ignore[assignment]
-                # Mirror custom_nick sanitization rule
-                import re as _re
-                raw_nick = _re.sub(r"[^A-Za-z0-9_-]", "", str(c.get("custom_nick", "")).strip())
-                raw_nick = _re.sub(r"^[^A-Za-z]+", "", raw_nick)[:15]
-                client.current_nick = raw_nick or client.identity.nick
+                client.current_nick = nick or client.identity.nick
                 seen_targets.append(client._connected_target)
 
             async def _fake_join(_chan):
@@ -223,17 +246,23 @@ class TestIrcErrorNumerics(unittest.TestCase):
 
             await client.ensure_connected("#ebooks")
             self.assertEqual(client.current_nick, "MyNick")
-            self.assertEqual(seen_targets, [("127.0.0.1", 6667, False)])
+            self.assertEqual(seen_targets, [("127.0.0.1", 6667, False, False, "MyNick")])
 
             # Same target reuses connection
             await client.ensure_connected("#ebooks")
             self.assertEqual(len(seen_targets), 1)
 
-            # Changing port triggers reconnect
+            # Changing port/TLS triggers reconnect
             cfg["port"] = 6697
             cfg["use_tls"] = True
             await client.ensure_connected("#ebooks")
-            self.assertEqual(seen_targets, [("127.0.0.1", 6667, False), ("127.0.0.1", 6697, True)])
+            self.assertEqual(
+                seen_targets,
+                [
+                    ("127.0.0.1", 6667, False, False, "MyNick"),
+                    ("127.0.0.1", 6697, True, False, "MyNick"),
+                ],
+            )
 
         asyncio.run(_run())
 
@@ -302,6 +331,12 @@ class TestIrcErrorNumerics(unittest.TestCase):
                     allow_loopback_for_tests=True,
                     local_ip_override="127.0.0.1",
                 )
+
+                async def _stall_connect(_channel=None):
+                    await asyncio.sleep(5.0)
+                    return "127.0.0.1"
+
+                engine.irc.ensure_connected = _stall_connect  # type: ignore[method-assign]
                 done_evt = threading.Event()
 
                 def _enqueue_on_loop() -> None:
@@ -341,7 +376,12 @@ class TestIdentity(unittest.TestCase):
         self.assertTrue(ident.user)
         self.assertTrue(ident.realname)
         self.assertTrue(ident.ctcp_version)
-        self.assertNotEqual(generate_nick(), generate_nick())
+        rng = random.Random(42)
+        draws = {generate_nick(rng) for _ in range(50)}
+        self.assertGreater(len(draws), 40)
+        for n in draws:
+            self.assertTrue(3 <= len(n) <= 12)
+            self.assertRegex(n, r"^[A-Za-z][A-Za-z0-9_-]+$")
 
     def test_default_saved_channels_include_irchighway_and_undernet(self) -> None:
         import app as app_mod
@@ -383,6 +423,59 @@ class TestIdentity(unittest.TestCase):
                 ("Ashurbanipal", "Dune"),
             ],
         )
+
+    def test_semver_update_comparison(self) -> None:
+        import app as app_mod
+
+        self.assertTrue(app_mod.is_newer_version("v1.0.3", "1.0.2"))
+        self.assertTrue(app_mod.is_newer_version("v1.1.0", "1.0.9"))
+        self.assertFalse(app_mod.is_newer_version("v1.0.2", "1.0.2"))
+        self.assertFalse(app_mod.is_newer_version("v1.0.1", "1.0.2"))
+        self.assertFalse(app_mod.is_newer_version("invalid", "1.0.2"))
+
+    def test_resolve_data_dir_migrates_and_respects_portable_flag(self) -> None:
+        import app as app_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            exe_dir = root / "app"
+            local_app = root / "localapp"
+            exe_dir.mkdir()
+            (exe_dir / "config.json").write_text('{"theme":"light"}', encoding="utf-8")
+
+            # Default frozen mode migrates config.json to LOCALAPPDATA/IRCBookFetcher
+            resolved = app_mod._resolve_data_dir(frozen=True, exe_dir=exe_dir, local_app_data=local_app)
+            self.assertEqual(resolved, local_app / "IRCBookFetcher")
+            self.assertTrue((resolved / "config.json").exists())
+            self.assertIn('"light"', (resolved / "config.json").read_text(encoding="utf-8"))
+
+            # portable.txt opts into storing data next to the .exe
+            (exe_dir / "portable.txt").write_text("", encoding="utf-8")
+            portable = app_mod._resolve_data_dir(frozen=True, exe_dir=exe_dir, local_app_data=local_app)
+            self.assertEqual(portable, exe_dir)
+
+    def test_set_portable_mode_toggles_marker_and_copies_files(self) -> None:
+        import app as app_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            exe_dir = root / "app"
+            local_app = root / "localapp"
+            local_dir = local_app / "IRCBookFetcher"
+            exe_dir.mkdir()
+            local_dir.mkdir(parents=True)
+            (local_dir / "config.json").write_text('{"theme":"dark"}', encoding="utf-8")
+
+            ok, _msg = app_mod._set_portable_mode(True, exe_dir=exe_dir, local_app_data=local_app)
+            self.assertTrue(ok)
+            self.assertTrue((exe_dir / "portable.txt").exists())
+            self.assertTrue((exe_dir / "config.json").exists())
+
+            (exe_dir / "config.json").write_text('{"theme":"light"}', encoding="utf-8")
+            ok2, _msg2 = app_mod._set_portable_mode(False, exe_dir=exe_dir, local_app_data=local_app)
+            self.assertTrue(ok2)
+            self.assertFalse((exe_dir / "portable.txt").exists())
+            self.assertIn('"light"', (local_dir / "config.json").read_text(encoding="utf-8"))
 
 
 class TestParserAndStorage(unittest.TestCase):
@@ -592,17 +685,51 @@ class TestSecurityControls(unittest.TestCase):
 
     def test_windows_reserved_filename_and_length_cap(self) -> None:
         self.assertEqual(sanitize_filename("CON.epub"), "_CON.epub")
+        self.assertEqual(sanitize_filename("CON.tar.gz"), "_CON.tar.gz")
+        self.assertEqual(sanitize_filename("CON .epub"), "_CON.epub")
         self.assertEqual(sanitize_filename("NUL.pdf"), "_NUL.pdf")
         self.assertEqual(sanitize_filename("..\\..\\evil.epub"), "evil.epub")
         long_name = "A" * 250 + ".epub"
         safe = sanitize_filename(long_name)
         self.assertTrue(safe.endswith(".epub"))
         self.assertLessEqual(len(safe), 160)
+        long_ext = "a." + "x" * 200
+        self.assertLessEqual(len(sanitize_filename(long_ext)), 160)
+
+    def test_zip_containing_executable_rejected_and_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td)
+            zpath = dest / "bad.zip"
+            zpath.write_bytes(_make_zip_bytes({"book.epub": b"PK\x03\x04ok", "malware.exe": b"MZ"}))
+            with self.assertRaises(DccError):
+                _maybe_extract_single_book_zip(zpath, dest)
+            self.assertFalse(zpath.exists())
+
+            # Safety scan also rejects & deletes bad zip even when auto-extract is off
+            zpath2 = dest / "bad_no_extract.zip"
+            zpath2.write_bytes(_make_zip_bytes({"malware.ps1": b"echo bad"}))
+            with self.assertRaises(DccError):
+                _validate_book_zip_safety(zpath2)
+            self.assertFalse(zpath2.exists())
+
+            # Corrupt zip and fake-header epub inside zip are both rejected AND unlinked (zero orphans)
+            corrupt = dest / "corrupt.zip"
+            corrupt.write_bytes(b"PK\x03\x04not_actually_a_zip")
+            with self.assertRaises(DccError):
+                _maybe_extract_single_book_zip(corrupt, dest)
+            self.assertFalse(corrupt.exists())
+
+            fake_epub_zip = dest / "fake_epub.zip"
+            fake_epub_zip.write_bytes(_make_zip_bytes({"Book.epub": b"NOT_PK_HEADER"}))
+            with self.assertRaises(DccError):
+                _maybe_extract_single_book_zip(fake_epub_zip, dest)
+            self.assertFalse(fake_epub_zip.exists())
+            self.assertFalse((dest / "Book.epub").exists())
 
     def test_disallowed_dcc_ips_include_cgnat_tailscale(self) -> None:
         for ip in ("127.0.0.1", "10.64.0.1", "192.168.1.5", "169.254.1.1", "100.64.0.10", "0.0.0.0"):
             self.assertTrue(_is_disallowed_dcc_ip(ip), f"Should block {ip}")
-        self.assertFalse(_is_disallowed_dcc_ip("74.196.7.53"))
+        self.assertFalse(_is_disallowed_dcc_ip("93.184.216.34"))
 
     def test_zip_bomb_rejected_in_search_archive(self) -> None:
         payload = _make_zip_bytes({"big.txt": b"A" * 5000})
@@ -767,7 +894,7 @@ class TestEndToEndMockIrcDcc(unittest.TestCase):
                     self.assertTrue(saved_file.exists())
                     self.assertEqual(saved_file.read_bytes(), fake_epub)
                 finally:
-                    await engine.irc.disconnect()
+                    await engine.shutdown()
                     irc_srv.close()
                     await irc_srv.wait_closed()
                     for srv in dcc_servers:
@@ -782,7 +909,9 @@ class TestEndToEndMockIrcDcc(unittest.TestCase):
             # 1. Fast cancel even with stall_timeout=30s
             async def _stalled_bot(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
                 try:
-                    await asyncio.sleep(5.0)
+                    await asyncio.wait_for(reader.read(1), timeout=5.0)
+                except Exception:
+                    pass
                 finally:
                     writer.close()
                     await writer.wait_closed()
@@ -853,7 +982,9 @@ class TestEndToEndMockIrcDcc(unittest.TestCase):
         async def _run() -> None:
             async def _silent_bot(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
                 try:
-                    await asyncio.sleep(3.0)
+                    await asyncio.wait_for(reader.read(1), timeout=3.0)
+                except Exception:
+                    pass
                 finally:
                     writer.close()
                     await writer.wait_closed()
@@ -1033,7 +1164,7 @@ class TestEndToEndMockIrcDcc(unittest.TestCase):
                     self.assertEqual(engine.search_state["result_count"], 0)
                     self.assertIn("no matches", (engine.search_state["notice"] or "").lower())
                 finally:
-                    await engine.irc.disconnect()
+                    await engine.shutdown()
                     irc_srv.close()
                     await irc_srv.wait_closed()
                     store.close()
@@ -1132,6 +1263,667 @@ class TestEndToEndMockIrcDcc(unittest.TestCase):
                     store.close()
 
         asyncio.run(_run())
+
+    def test_fetch_latest_release_status_and_url_validation(self) -> None:
+        import json as _json
+        import app as app_mod
+
+        class _FakeSSLSock:
+            def __init__(self, body: bytes, status: str = "HTTP/1.0 200 OK") -> None:
+                self._data = f"{status}\r\nContent-Type: application/json\r\n\r\n".encode("ascii") + body
+                self._sent = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def settimeout(self, _t):
+                pass
+
+            def sendall(self, _b):
+                pass
+
+            def recv(self, _n):
+                if self._sent:
+                    return b""
+                self._sent = True
+                return self._data
+
+        class _FakeSock:
+            def close(self):
+                pass
+
+        # 1. Newer release with non-repo URLs sanitized -> status=update
+        upd_payload = _json.dumps(
+            {
+                "tag_name": "v9.9.9",
+                "html_url": "https://evil.example/fake",
+                "name": "v9.9.9",
+                "body": "- Fixed bug",
+                "assets": [
+                    {
+                        "name": "IRCBookFetcher.exe",
+                        "browser_download_url": "https://github.com/other/repo/releases/bad.exe",
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        with patch("app._connect_ipv4_tls", return_value=(_FakeSock(), _FakeSSLSock(upd_payload))):
+            res = app_mod.fetch_latest_release("10.64.0.1")
+        self.assertEqual(res["status"], "update")
+        self.assertEqual(res["html_url"], app_mod.GITHUB_RELEASES_URL)
+        self.assertEqual(res["exe_url"], "")
+
+        # 2. Same version -> status=up_to_date
+        same_payload = _json.dumps({"tag_name": f"v{app_mod.APP_VERSION}"}).encode("utf-8")
+        with patch("app._connect_ipv4_tls", return_value=(_FakeSock(), _FakeSSLSock(same_payload))):
+            res2 = app_mod.fetch_latest_release("10.64.0.1")
+        self.assertEqual(res2["status"], "up_to_date")
+
+        # 3. Network error -> status=error
+        with patch("app._connect_ipv4_tls", side_effect=OSError("unreachable")):
+            res3 = app_mod.fetch_latest_release("10.64.0.1")
+        self.assertEqual(res3["status"], "error")
+        self.assertIn("unreachable", res3["error"])
+
+    def test_storage_checkpoint_and_fallback_field_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = CatalogStore(Path(td) / "fb.db")
+            try:
+                dl = store.create_download(
+                    {
+                        "raw_trigger": "!PrimaryBot Author - Book.epub",
+                        "bot": "PrimaryBot",
+                        "channel": "#ebooks",
+                        "title": "Book",
+                        "author": "Author",
+                        "format": "EPUB",
+                        "filename": "Book.epub",
+                    }
+                )
+                updated = store.update_download(
+                    dl["id"],
+                    bot="AltBot",
+                    raw_trigger="!AltBot Author - Book.epub",
+                    filename="Book_alt.epub",
+                    status="requesting",
+                )
+                assert updated is not None
+                self.assertEqual(updated["bot"], "AltBot")
+                self.assertEqual(updated["raw_trigger"], "!AltBot Author - Book.epub")
+                self.assertEqual(updated["filename"], "Book_alt.epub")
+                store.checkpoint()
+            finally:
+                store.close()
+
+    def test_auto_fallback_to_alt_bot_on_reverse_dcc(self) -> None:
+        async def _serve_once(payload: bytes) -> tuple[asyncio.Server, int]:
+            async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                try:
+                    writer.write(payload)
+                    await writer.drain()
+                    try:
+                        await asyncio.wait_for(reader.readexactly(4), timeout=2)
+                    except Exception:
+                        pass
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            srv = await asyncio.start_server(_handle, "127.0.0.1", 0)
+            return srv, srv.sockets[0].getsockname()[1]
+
+        async def _run() -> None:
+            fake_epub = _make_zip_bytes({"mimetype": b"application/epub+zip"})
+            dcc_servers: list[asyncio.Server] = []
+
+            async def _mock_irc(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                nick = "user"
+                try:
+                    while True:
+                        raw = await reader.readline()
+                        if not raw:
+                            break
+                        line = raw.decode("utf-8").strip()
+                        if line.startswith("NICK "):
+                            nick = line.split(" ", 1)[1]
+                        elif line.startswith("USER "):
+                            writer.write(f":mock.irc 001 {nick} :Welcome\r\n".encode())
+                            await writer.drain()
+                        elif line.startswith("JOIN "):
+                            chan = line.split(" ", 1)[1]
+                            writer.write(f":mock.irc 366 {nick} {chan} :End of /NAMES\r\n".encode())
+                            await writer.drain()
+                        elif line.startswith("PRIVMSG ") and ":!PrimaryBot " in line:
+                            ip_int = int(ipaddress.IPv4Address("127.0.0.1"))
+                            writer.write(
+                                f':PrimaryBot PRIVMSG {nick} :\x01DCC SEND "FallbackBook.epub" {ip_int} 0 {len(fake_epub)} 99\x01\r\n'.encode()
+                            )
+                            await writer.drain()
+                        elif line.startswith("PRIVMSG ") and ":!AltBot " in line:
+                            s1, p1 = await _serve_once(fake_epub)
+                            dcc_servers.append(s1)
+                            ip_int = int(ipaddress.IPv4Address("127.0.0.1"))
+                            writer.write(
+                                f':AltBot PRIVMSG {nick} :\x01DCC SEND "FallbackBook.epub" {ip_int} {p1} {len(fake_epub)}\x01\r\n'.encode()
+                            )
+                            await writer.drain()
+                        elif line.startswith("QUIT"):
+                            break
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            irc_srv = await asyncio.start_server(_mock_irc, "127.0.0.1", 0)
+            irc_port = irc_srv.sockets[0].getsockname()[1]
+
+            with tempfile.TemporaryDirectory() as td:
+                store = CatalogStore(Path(td) / "fb_e2e.db")
+                cfg = {
+                    "server": "127.0.0.1",
+                    "port": irc_port,
+                    "use_tls": False,
+                    "channel": "#ebooks",
+                    "download_dir": td,
+                    "cooldown_seconds": 0,
+                    "queue_wait_timeout_seconds": 5,
+                    "transfer_stall_timeout_seconds": 5,
+                    "auto_fallback_alt_bots": True,
+                }
+                engine = BookFetcherEngine(
+                    store=store,
+                    config_getter=lambda: cfg,
+                    emit=lambda _e, _d: None,
+                    allow_loopback_for_tests=True,
+                    local_ip_override="127.0.0.1",
+                )
+                try:
+                    queued = engine.enqueue_downloads(
+                        [
+                            {
+                                "raw_trigger": "!PrimaryBot Author - FallbackBook.epub",
+                                "bot": "PrimaryBot",
+                                "channel": "#ebooks",
+                                "title": "FallbackBook",
+                                "author": "Author",
+                                "format": "EPUB",
+                                "filename": "FallbackBook.epub",
+                                "size_bytes": len(fake_epub),
+                                "alt_entries": [
+                                    {
+                                        "raw_trigger": "!AltBot Author - FallbackBook.epub",
+                                        "bot": "AltBot",
+                                        "filename": "FallbackBook.epub",
+                                        "size_bytes": len(fake_epub),
+                                    }
+                                ],
+                            }
+                        ]
+                    )
+                    dl_id = queued[0]["id"]
+                    for _ in range(50):
+                        row = store.get_download(dl_id)
+                        if row and row["status"] in ("done", "failed", "cancelled"):
+                            break
+                        await asyncio.sleep(0.05)
+                    row = store.get_download(dl_id)
+                    assert row is not None
+                    self.assertEqual(row["status"], "done", f"Expected fallback success, got: {row.get('error')}")
+                    self.assertEqual(row["bot"], "AltBot")
+                    self.assertTrue(Path(row["output_path"]).exists())
+                finally:
+                    await engine.shutdown()
+                    irc_srv.close()
+                    await irc_srv.wait_closed()
+                    for s in dcc_servers:
+                        s.close()
+                        await s.wait_closed()
+                    store.close()
+
+        asyncio.run(_run())
+
+    def test_auto_fallback_disabled_does_not_retry_alt_bot(self) -> None:
+        async def _run() -> None:
+            alt_triggered = False
+
+            async def _mock_irc(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                nonlocal alt_triggered
+                nick = "user"
+                try:
+                    while True:
+                        raw = await reader.readline()
+                        if not raw:
+                            break
+                        line = raw.decode("utf-8").strip()
+                        if line.startswith("NICK "):
+                            nick = line.split(" ", 1)[1]
+                        elif line.startswith("USER "):
+                            writer.write(f":mock.irc 001 {nick} :Welcome\r\n".encode())
+                            await writer.drain()
+                        elif line.startswith("JOIN "):
+                            chan = line.split(" ", 1)[1]
+                            writer.write(f":mock.irc 366 {nick} {chan} :End of /NAMES\r\n".encode())
+                            await writer.drain()
+                        elif line.startswith("PRIVMSG ") and ":!PrimaryBot " in line:
+                            ip_int = int(ipaddress.IPv4Address("127.0.0.1"))
+                            writer.write(
+                                f':PrimaryBot PRIVMSG {nick} :\x01DCC SEND "NoFallback.epub" {ip_int} 0 100 7\x01\r\n'.encode()
+                            )
+                            await writer.drain()
+                        elif line.startswith("PRIVMSG ") and ":!AltBot " in line:
+                            alt_triggered = True
+                        elif line.startswith("QUIT"):
+                            break
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            irc_srv = await asyncio.start_server(_mock_irc, "127.0.0.1", 0)
+            irc_port = irc_srv.sockets[0].getsockname()[1]
+
+            with tempfile.TemporaryDirectory() as td:
+                store = CatalogStore(Path(td) / "fb_off.db")
+                cfg = {
+                    "server": "127.0.0.1",
+                    "port": irc_port,
+                    "use_tls": False,
+                    "channel": "#ebooks",
+                    "download_dir": td,
+                    "cooldown_seconds": 0,
+                    "queue_wait_timeout_seconds": 5,
+                    "transfer_stall_timeout_seconds": 5,
+                    "auto_fallback_alt_bots": False,
+                }
+                engine = BookFetcherEngine(
+                    store=store,
+                    config_getter=lambda: cfg,
+                    emit=lambda _e, _d: None,
+                    allow_loopback_for_tests=True,
+                    local_ip_override="127.0.0.1",
+                )
+                try:
+                    queued = engine.enqueue_downloads(
+                        [
+                            {
+                                "raw_trigger": "!PrimaryBot Author - NoFallback.epub",
+                                "bot": "PrimaryBot",
+                                "channel": "#ebooks",
+                                "title": "NoFallback",
+                                "author": "Author",
+                                "format": "EPUB",
+                                "filename": "NoFallback.epub",
+                                "alt_entries": [
+                                    {
+                                        "raw_trigger": "!AltBot Author - NoFallback.epub",
+                                        "bot": "AltBot",
+                                        "filename": "NoFallback.epub",
+                                    }
+                                ],
+                            }
+                        ]
+                    )
+                    dl_id = queued[0]["id"]
+                    for _ in range(50):
+                        row = store.get_download(dl_id)
+                        if row and row["status"] in ("done", "failed", "cancelled"):
+                            break
+                        await asyncio.sleep(0.05)
+                    row = store.get_download(dl_id)
+                    assert row is not None
+                    self.assertEqual(row["status"], "failed")
+                    self.assertEqual(row["bot"], "PrimaryBot")
+                    self.assertFalse(alt_triggered)
+                finally:
+                    await engine.shutdown()
+                    irc_srv.close()
+                    await irc_srv.wait_closed()
+                    store.close()
+
+        asyncio.run(_run())
+
+    def test_no_match_query_echo_does_not_abort_positive_search(self) -> None:
+        async def _serve_once(payload: bytes) -> tuple[asyncio.Server, int]:
+            async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                try:
+                    writer.write(payload)
+                    await writer.drain()
+                    try:
+                        await asyncio.wait_for(reader.readexactly(4), timeout=2)
+                    except Exception:
+                        pass
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            srv = await asyncio.start_server(_handle, "127.0.0.1", 0)
+            return srv, srv.sockets[0].getsockname()[1]
+
+        async def _run() -> None:
+            real_zip = _make_zip_bytes({"results.txt": b"!Bsk Author - Nothing Found.epub ::INFO:: 1 MB\n"})
+            dcc_servers: list[asyncio.Server] = []
+
+            async def _mock_irc(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                nick = "user"
+                try:
+                    while True:
+                        raw = await reader.readline()
+                        if not raw:
+                            break
+                        line = raw.decode("utf-8").strip()
+                        if line.startswith("NICK "):
+                            nick = line.split(" ", 1)[1]
+                        elif line.startswith("USER "):
+                            writer.write(f":mock.irc 001 {nick} :Welcome\r\n".encode())
+                            await writer.drain()
+                        elif line.startswith("JOIN "):
+                            chan = line.split(" ", 1)[1]
+                            writer.write(f":mock.irc 366 {nick} {chan} :End of /NAMES\r\n".encode())
+                            await writer.drain()
+                        elif line.startswith("PRIVMSG ") and ":@search " in line:
+                            writer.write(
+                                f':SearchBot NOTICE {nick} :Your search for "Nothing Found" returned 12 matches. Sending results.\r\n'.encode()
+                            )
+                            await writer.drain()
+                            await asyncio.sleep(0.1)
+                            s1, p1 = await _serve_once(real_zip)
+                            dcc_servers.append(s1)
+                            ip_int = int(ipaddress.IPv4Address("127.0.0.1"))
+                            writer.write(
+                                f":SearchBot PRIVMSG {nick} :\x01DCC SEND results.zip {ip_int} {p1} {len(real_zip)}\x01\r\n".encode()
+                            )
+                            await writer.drain()
+                        elif line.startswith("QUIT"):
+                            break
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            irc_srv = await asyncio.start_server(_mock_irc, "127.0.0.1", 0)
+            irc_port = irc_srv.sockets[0].getsockname()[1]
+
+            with tempfile.TemporaryDirectory() as td:
+                store = CatalogStore(Path(td) / "echo.db")
+                cfg = {
+                    "server": "127.0.0.1",
+                    "port": irc_port,
+                    "use_tls": False,
+                    "channel": "#ebooks",
+                    "search_prefix": "@search",
+                    "download_dir": td,
+                    "search_timeout_seconds": 10,
+                }
+                engine = BookFetcherEngine(
+                    store=store,
+                    config_getter=lambda: cfg,
+                    emit=lambda _e, _d: None,
+                    allow_loopback_for_tests=True,
+                    local_ip_override="127.0.0.1",
+                )
+                try:
+                    res = await asyncio.wait_for(engine.run_search("Nothing Found"), timeout=5.0)
+                    self.assertEqual(len(res["entries"]), 1)
+                    self.assertEqual(res["entries"][0]["title"], "Nothing Found")
+                finally:
+                    await engine.shutdown()
+                    irc_srv.close()
+                    await irc_srv.wait_closed()
+                    for s in dcc_servers:
+                        s.close()
+                        await s.wait_closed()
+                    store.close()
+
+        asyncio.run(_run())
+
+    def test_parser_preserves_1984_and_2001_titles_while_stripping_firetown_ids(self) -> None:
+        lines = "\n".join([
+            "!Horla 1984 - George Orwell.epub ::INFO:: 1.2 MB",
+            "!Bsk 2001 A Space Odyssey.epub ::INFO:: 1.5 MB",
+            "!Firetown 191507 Kumo Kagyu - Book Title.epub ::INFO:: 3.0 MB",
+        ])
+        entries = parse_search_results(lines, channel="#ebooks")
+        by_bot = {e.bot: e for e in entries}
+        self.assertIn("1984", by_bot["Horla"].author + " " + by_bot["Horla"].title)
+        self.assertIn("2001", by_bot["Bsk"].title)
+        self.assertNotIn("191507", by_bot["Firetown"].author)
+        self.assertEqual(by_bot["Firetown"].author, "Kumo Kagyu")
+
+    def test_deduplicate_entries_ranks_deprioritized_bots_last(self) -> None:
+        lines = "\n".join([
+            "!BrokenBot Frank Herbert - Dune.epub ::INFO:: 1.2 MB",
+            "!GoodBot Frank Herbert - Dune.epub ::INFO:: 1.2 MB",
+        ])
+        entries = [e.to_dict() for e in parse_search_results(lines, channel="#ebooks")]
+        deduped = deduplicate_entries(entries, deprioritized_bots={"brokenbot"})
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0]["bot"], "GoodBot")
+        self.assertEqual(deduped[0]["alt_entries"][0]["bot"], "BrokenBot")
+
+    def test_zip_extract_prefers_primary_ebook_over_readme_txt(self) -> None:
+        from irc_dcc import _maybe_extract_single_book_zip
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td)
+            zpath = dest / "bundle.zip"
+            zpath.write_bytes(
+                _make_zip_bytes(
+                    {
+                        "Book.epub": b"PK\x03\x04fakeepub",
+                        "readme.txt": b"Uploaded by someone",
+                    }
+                )
+            )
+            out = _maybe_extract_single_book_zip(zpath, dest)
+            self.assertEqual(out.name, "Book.epub")
+            self.assertTrue(out.exists())
+            self.assertFalse(zpath.exists())
+
+    def test_download_history_survives_clear_finished_downloads(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = CatalogStore(Path(td) / "hist.db")
+            try:
+                dl = store.create_download(
+                    {
+                        "raw_trigger": "!Bot Frank Herbert - Dune.epub",
+                        "bot": "Bot",
+                        "channel": "#ebooks",
+                        "title": "Dune",
+                        "author": "Frank Herbert",
+                        "format": "EPUB",
+                        "filename": "Dune.epub",
+                    }
+                )
+                store.update_download(dl["id"], status="done")
+                store.record_download_history("frank herbert|dune|EPUB", "Dune", "Frank Herbert", "EPUB", "Dune.epub")
+                self.assertEqual(store.clear_finished_downloads(), 1)
+                self.assertEqual(len(store.list_downloads()), 0)
+                self.assertIn("frank herbert|dune|EPUB", store.get_downloaded_keys())
+                self.assertEqual(store.clear_download_history(), 1)
+                self.assertEqual(len(store.get_downloaded_keys()), 0)
+            finally:
+                store.close()
+
+    def test_clear_all_searches_cascades_entries_and_keeps_download_history(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = CatalogStore(Path(td) / "wipe_s.db")
+            try:
+                sid = store.create_search("Dune", "#ebooks")
+                entries = parse_search_results("!BotA Frank Herbert - Dune.epub ::INFO:: 1.1 MB", "#ebooks")
+                store.save_search_entries(sid, [e.to_dict() for e in entries])
+                store.record_download_history("frank herbert|dune|EPUB", "Dune", "Frank Herbert", "EPUB", "Dune.epub")
+
+                removed = store.clear_all_searches()
+                self.assertEqual(removed, 1)
+                self.assertEqual(store.list_searches(), [])
+                self.assertEqual(store.get_search_entries(sid), [])
+                # Download history must stay intact
+                self.assertIn("frank herbert|dune|EPUB", store.get_downloaded_keys())
+                # Verify new helpers: count_searches, mark_interrupted_searches, prune_old_searches
+                s_run = store.create_search("Running", "#ebooks", status="running")
+                self.assertEqual(store.count_searches(), 1)
+                self.assertEqual(store.mark_interrupted_searches(), 1)
+                s_row = [s for s in store.list_searches() if s["id"] == s_run][0]
+                self.assertEqual(s_row["status"], "failed")
+                store.create_search("Two", "#ebooks", status="done")
+                store.prune_old_searches(keep=1)
+                self.assertEqual(store.count_searches(), 1)
+            finally:
+                store.close()
+
+    def test_parser_tab_size_year_one_by_dots_and_7z_rank(self) -> None:
+        tab_entry = parse_trigger_line("!Bsk Author - Book Title.epub\t1.4 MB", channel="#ebooks")
+        self.assertIsNotNone(tab_entry)
+        assert tab_entry is not None
+        self.assertEqual(tab_entry.format, "EPUB")
+        self.assertEqual(tab_entry.size_text, "1.4 MB")
+        self.assertEqual(tab_entry.raw_trigger, "!Bsk Author - Book Title.epub")
+
+        nora = parse_trigger_line("!Bsk Nora Roberts - Year One.epub ::INFO:: 1.2 MB", channel="#ebooks")
+        assert nora is not None
+        self.assertEqual(nora.author, "Nora Roberts")
+        self.assertEqual(nora.title, "Year One")
+
+        death = parse_trigger_line("!Bsk Death by Chocolate.epub ::INFO:: 1 MB", channel="#ebooks")
+        assert death is not None
+        self.assertEqual(death.author, "—")
+
+        num_dot = parse_trigger_line("!Bsk World Report 2024.01 ::INFO:: 1 MB", channel="#ebooks")
+        assert num_dot is not None
+        self.assertEqual(num_dot.format, "OTHER")
+        self.assertIn("2024.01", num_dot.title)
+
+        # Direct EPUB must outrank EPUB (7Z)
+        e_7z = parse_trigger_line("!BotA Frank Herbert - Dune (epub).7z ::INFO:: 1 MB", channel="#ebooks")
+        e_dir = parse_trigger_line("!BotB Frank Herbert - Dune.epub ::INFO:: 1 MB", channel="#ebooks")
+        assert e_7z is not None and e_dir is not None
+        deduped = deduplicate_entries([e_7z.to_dict(), e_dir.to_dict()])
+        self.assertEqual(deduped[0]["bot"], "BotB")
+
+        # "Title by Author" supports initials/honorifics/particles and rejects repeated words
+        for line, exp_author, exp_title in (
+            ("!Bsk Harry Potter by J.K. Rowling.epub", "J.K. Rowling", "Harry Potter"),
+            ("!Bsk The Time Machine by H.G. Wells.epub", "H.G. Wells", "The Time Machine"),
+            ("!Bsk Green Eggs by Dr. Seuss.epub", "Dr. Seuss", "Green Eggs"),
+            ("!Bsk Slan by A. E. van Vogt.epub", "A. E. van Vogt", "Slan"),
+            ("!Bsk Master and Commander by Patrick O'Brien.epub", "Patrick O'Brien", "Master and Commander"),
+            ("!Bsk Step by Step Guide.epub", "—", "Step by Step Guide"),
+        ):
+            e = parse_trigger_line(line, channel="#ebooks")
+            assert e is not None
+            self.assertEqual(e.author, exp_author, line)
+            self.assertEqual(e.title, exp_title, line)
+
+    def test_fetch_sha256_expected_redirect_and_host_allowlist(self) -> None:
+        import app as app_mod
+
+        class _RespSock:
+            def __init__(self, raw: bytes) -> None:
+                self._raw = raw
+                self._sent = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def sendall(self, _b):
+                pass
+
+            def recv(self, _n):
+                if self._sent:
+                    return b""
+                self._sent = True
+                return self._raw
+
+        class _FakeSock:
+            def close(self):
+                pass
+
+        digest = "a" * 64
+        redir = (
+            b"HTTP/1.0 302 Found\r\n"
+            b"Location: https://release-assets.githubusercontent.com/files/SHA256SUMS.txt\r\n\r\n"
+        )
+        ok_body = f"HTTP/1.0 200 OK\r\n\r\n{digest}  IRCBookFetcher.exe\n".encode("ascii")
+        calls = [(_FakeSock(), _RespSock(redir)), (_FakeSock(), _RespSock(ok_body))]
+
+        with patch("app._connect_ipv4_tls", side_effect=calls):
+            got = app_mod.fetch_sha256_expected(
+                "https://github.com/AleksGeckmo/irc-book-fetcher/releases/download/v1.0.3/SHA256SUMS.txt",
+                "10.64.0.1",
+            )
+        self.assertEqual(got, digest)
+
+        # Rejects non-repo URLs and untrusted redirect hosts
+        self.assertIsNone(app_mod.fetch_sha256_expected("https://evil.example/SHA256SUMS.txt", "10.64.0.1"))
+        bad_redir = b"HTTP/1.0 302 Found\r\nLocation: https://evil.example/SHA256SUMS.txt\r\n\r\n"
+        with patch("app._connect_ipv4_tls", return_value=(_FakeSock(), _RespSock(bad_redir))):
+            self.assertIsNone(
+                app_mod.fetch_sha256_expected(
+                    "https://github.com/AleksGeckmo/irc-book-fetcher/releases/download/v1.0.3/SHA256SUMS.txt",
+                    "10.64.0.1",
+                )
+            )
+
+    def test_storage_auto_vacuum_migration_and_memory_mode(self) -> None:
+        import sqlite3
+
+        mem = CatalogStore(":memory:")
+        try:
+            self.assertEqual(mem.count_searches(), 0)
+        finally:
+            mem.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            db_p = Path(td) / "legacy.db"
+            raw_con = sqlite3.connect(str(db_p))
+            raw_con.execute("CREATE TABLE dummy (x TEXT)")
+            raw_con.executemany("INSERT INTO dummy VALUES (?)", [("A" * 1000,)] * 50)
+            raw_con.execute("DELETE FROM dummy")
+            raw_con.commit()
+            self.assertEqual(raw_con.execute("PRAGMA auto_vacuum").fetchone()[0], 0)
+            self.assertGreater(raw_con.execute("PRAGMA freelist_count").fetchone()[0], 0)
+            raw_con.close()
+
+            store = CatalogStore(db_p)
+            try:
+                av = store._conn.execute("PRAGMA auto_vacuum").fetchone()[0]
+                fc = store._conn.execute("PRAGMA freelist_count").fetchone()[0]
+                self.assertEqual(av, 2)
+                self.assertEqual(fc, 0)
+            finally:
+                store.close()
+
+    def test_load_config_null_network_interface_falls_back_to_auto_vpn(self) -> None:
+        import app as app_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = Path(td) / "config.json"
+            cfg_p.write_text('{"network_interface": null, "port_ui": 8788}', encoding="utf-8")
+            with patch.object(app_mod, "CONFIG_PATH", cfg_p):
+                backend = app_mod.AppBackend(lambda _e, _d: None, allow_update_check=False, smoke_test=True)
+                try:
+                    self.assertEqual(backend.config["network_interface"], INTERFACE_AUTO_VPN)
+                    self.assertNotIn("port_ui", backend.config)
+                finally:
+                    backend.shutdown()
+
+    def test_clean_filename_and_author_subfolder_helpers(self) -> None:
+        from irc_dcc import _build_clean_filename, _resolve_output_dir
+
+        self.assertEqual(_build_clean_filename("Dune", "Frank Herbert", ".epub"), "Frank Herbert - Dune.epub")
+        self.assertEqual(_build_clean_filename("Dune", "—", ".epub"), "Dune.epub")
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.assertEqual(_resolve_output_dir(base, "Frank Herbert", True), base / "Frank Herbert")
+            self.assertEqual(_resolve_output_dir(base, "Frank Herbert", False), base)
+            self.assertEqual(_resolve_output_dir(base, "—", True), base)
+            self.assertEqual(_resolve_output_dir(base, "Unknown", True), base)
+            # Traversal attempt must stay contained under base
+            safe_sub = _resolve_output_dir(base, "..\\..\\evil", True)
+            self.assertEqual(safe_sub.resolve().parent, base.resolve())
 
     def test_skips_empty_non_search_bot_dcc_and_waits_for_search_bot(self) -> None:
         async def _serve_once(payload: bytes) -> tuple[asyncio.Server, int]:

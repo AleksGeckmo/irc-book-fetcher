@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -50,6 +51,9 @@ _EXCLUDED_MODULES = (
     "PySide6.QtWebSockets",
     "PySide6.QtXml",
     "PySide6.QtMultimedia",
+    "PySide6.QtOpenGLWidgets",
+    "PySide6.QtPdf",
+    "PySide6.QtWebChannel",
 )
 
 
@@ -135,7 +139,7 @@ def build() -> int:
         "--paths",
         str(SRC_DIR),
         "--add-data",
-        f"{SRC_DIR / 'assets'};assets",
+        f"{SRC_DIR / 'assets'}{os.pathsep}assets",
         "--distpath",
         str(PROJECT_ROOT),
         "--workpath",
@@ -149,13 +153,15 @@ def build() -> int:
     cmd.append(str(SRC_DIR / "app.py"))
 
     print("Building lightweight IRCBookFetcher.exe...")
-    proc = subprocess.run(cmd, cwd=str(PROJECT_ROOT), check=False)
-    if proc.returncode == 0:
+    try:
+        proc = subprocess.run(cmd, cwd=str(PROJECT_ROOT), check=False)
+        if proc.returncode == 0:
+            exe_path = PROJECT_ROOT / "IRCBookFetcher.exe"
+            if exe_path.exists():
+                print(f"Built {exe_path} ({exe_path.stat().st_size:,} bytes)")
+        return proc.returncode
+    finally:
         shutil.rmtree(BUILD_TMP, ignore_errors=True)
-        exe_path = PROJECT_ROOT / "IRCBookFetcher.exe"
-        if exe_path.exists():
-            print(f"Built {exe_path} ({exe_path.stat().st_size:,} bytes)")
-    return proc.returncode
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ import re
 import socket
 import ssl
 import subprocess
+import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -57,9 +58,11 @@ _VPN_ADAPTER_TOKENS = (
     "cloudflarewarp",
     "azirevpn",
     "amnezia",
+    "tunnelbear",
+    "cloudflare",
     "private internet access",
 )
-_VPN_SHORT_TOKEN_RE = re.compile(r"(?:^|[^a-z])(?:wg|tun|tap|utun|pia|vpn)(?:[^a-z]|$)")
+_VPN_SHORT_TOKEN_RE = re.compile(r"(?:^|[^a-z])(?:wg|tun|tap|utun|pia|vpn|warp)(?:[^a-z]|$)")
 _EXCLUDED_AUTO_TOKENS = (
     "tailscale",
     "zerotier",
@@ -82,7 +85,17 @@ _EXCLUDED_AUTO_TOKENS = (
 )
 
 _EXIT_IP_CACHE: Dict[str, Tuple[float, dict]] = {}
+_EXIT_IP_CACHE_LOCK = threading.Lock()
 _EXIT_IP_CACHE_TTL = 30.0
+_EXIT_IP_CACHE_MAX = 16
+
+
+def clear_exit_ip_cache(bind_ip: Optional[str] = None) -> None:
+    with _EXIT_IP_CACHE_LOCK:
+        if bind_ip is None:
+            _EXIT_IP_CACHE.clear()
+        else:
+            _EXIT_IP_CACHE.pop(bind_ip, None)
 
 
 class VpnGateError(RuntimeError):
@@ -204,7 +217,7 @@ def match_network_interface(up_adapters: List[dict], interface_setting: str = IN
     raw = (interface_setting or INTERFACE_AUTO_VPN).strip()
     low = raw.lower()
 
-    if low in (INTERFACE_ANY.lower(), "any", "none"):
+    if low in (INTERFACE_ANY.lower(), "any"):
         return VpnStatus(
             connected=True,
             adapter_name=INTERFACE_ANY,
@@ -239,23 +252,11 @@ def match_network_interface(up_adapters: List[dict], interface_setting: str = IN
             mode="vpn",
         )
 
-    # Exact match first (qBittorrent-style interface lock), then substring fallback
+    # Exact case-insensitive match only (qBittorrent-style fail-closed interface lock)
     for entry in up_adapters:
         name = str(entry.get("name", ""))
         ip = str(entry.get("ipv4", ""))
         if name.lower() == low and _is_usable_ipv4(ip):
-            return VpnStatus(
-                connected=True,
-                adapter_name=name,
-                ipv4=ip,
-                all_up_adapters=up_adapters,
-                error=None,
-                mode="bound",
-            )
-    for entry in up_adapters:
-        name = str(entry.get("name", ""))
-        ip = str(entry.get("ipv4", ""))
-        if low in name.lower() and _is_usable_ipv4(ip):
             return VpnStatus(
                 connected=True,
                 adapter_name=name,
@@ -278,11 +279,6 @@ def match_network_interface(up_adapters: List[dict], interface_setting: str = IN
     )
 
 
-def match_vpn_adapter(up_adapters: List[dict], adapter_match: str = "mullvad") -> VpnStatus:
-    """Backward-compatible wrapper around match_network_interface."""
-    return match_network_interface(up_adapters, interface_setting=adapter_match)
-
-
 def resolve_network_interface(interface_setting: str = INTERFACE_AUTO_VPN) -> VpnStatus:
     """Inspect live OS adapters and resolve the configured interface setting."""
     try:
@@ -298,11 +294,6 @@ def resolve_network_interface(interface_setting: str = INTERFACE_AUTO_VPN) -> Vp
     return match_network_interface(up_adapters, interface_setting=interface_setting)
 
 
-def detect_mullvad(adapter_match: str = "mullvad") -> VpnStatus:
-    """Backward-compatible helper matching a specific adapter or VPN mode."""
-    return resolve_network_interface(interface_setting=adapter_match)
-
-
 def assert_bind_ip(interface_setting: str = INTERFACE_AUTO_VPN) -> Optional[str]:
     """Return the bound IPv4 address, None for 'Any interface', or raise VpnGateError."""
     status = resolve_network_interface(interface_setting=interface_setting)
@@ -315,18 +306,14 @@ def assert_bind_ip(interface_setting: str = INTERFACE_AUTO_VPN) -> Optional[str]
     return status.ipv4
 
 
-def assert_mullvad_ip(adapter_match: str = "mullvad") -> str:
-    """Backward-compatible helper requiring a non-None IPv4 for a VPN adapter."""
-    ip = assert_bind_ip(interface_setting=adapter_match)
-    if not ip:
-        raise VpnGateError("Mullvad VPN is disconnected.")
-    return ip
-
-
 def _fetch_mullvad_exit_json(bind_ip: str, timeout: float = 6.0) -> dict:
-    """Fetch https://am.i.mullvad.net/json bound to bind_ip (HTTP/1.0, no chunking)."""
+    """Fetch https://am.i.mullvad.net/json bound to bind_ip (HTTP/1.0, AF_INET)."""
+    infos = socket.getaddrinfo("am.i.mullvad.net", 443, socket.AF_INET, socket.SOCK_STREAM)
+    if not infos:
+        raise VpnGateError("Could not resolve IPv4 address for am.i.mullvad.net.")
+    target_ip = infos[0][4][0]
     sock = socket.create_connection(
-        ("am.i.mullvad.net", 443),
+        (target_ip, 443),
         timeout=timeout,
         source_address=(bind_ip, 0),
     )
@@ -360,7 +347,8 @@ def _fetch_mullvad_exit_json(bind_ip: str, timeout: float = 6.0) -> dict:
         raise VpnGateError("Invalid response from am.i.mullvad.net while verifying exit IP.")
     header_bytes, body_bytes = raw.split(b"\r\n\r\n", 1)
     status_line = header_bytes.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
-    if " 200 " not in f" {status_line} ":
+    parts = status_line.split()
+    if len(parts) < 2 or parts[1] != "200":
         raise VpnGateError(f"Unexpected HTTP status from am.i.mullvad.net: {status_line}")
     body = body_bytes.decode("utf-8", errors="replace").strip()
     return json.loads(body)
@@ -379,9 +367,10 @@ def verify_mullvad_exit_ip(
     """
     now = time.monotonic()
     if not force_refresh:
-        cached = _EXIT_IP_CACHE.get(bind_ip)
-        if cached and (now - cached[0]) < _EXIT_IP_CACHE_TTL:
-            return cached[1]
+        with _EXIT_IP_CACHE_LOCK:
+            cached = _EXIT_IP_CACHE.get(bind_ip)
+            if cached and (now - cached[0]) < _EXIT_IP_CACHE_TTL:
+                return dict(cached[1])
 
     try:
         data = _fetch_mullvad_exit_json(bind_ip, timeout=timeout)
@@ -404,5 +393,8 @@ def verify_mullvad_exit_ip(
             "IRCBookFetcher.exe directly from Windows Explorer."
         )
 
-    _EXIT_IP_CACHE[bind_ip] = (now, info)
-    return info
+    with _EXIT_IP_CACHE_LOCK:
+        if len(_EXIT_IP_CACHE) >= _EXIT_IP_CACHE_MAX:
+            _EXIT_IP_CACHE.clear()
+        _EXIT_IP_CACHE[bind_ip] = (now, info)
+    return dict(info)

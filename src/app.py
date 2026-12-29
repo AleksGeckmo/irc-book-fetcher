@@ -10,14 +10,20 @@ import argparse
 import asyncio
 import ctypes
 from datetime import datetime
+import hashlib
+import html
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import socket
+import ssl
 import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
+import webbrowser
 
 from PySide6.QtCore import QObject, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QLinearGradient, QPainter, QPixmap, QShortcut
@@ -35,52 +41,311 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
-from irc_dcc import BookFetcherEngine
+from irc_dcc import BookFetcherEngine, _sanitize_custom_nick, _sanitize_channel
 from parser import deduplicate_entries, reparse_entry
 from storage import CatalogStore
 from vpn_gate import (
     INTERFACE_ANY,
     INTERFACE_AUTO_VPN,
+    clear_exit_ip_cache,
     list_network_interfaces,
     resolve_network_interface,
 )
 
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
+GITHUB_REPO_PREFIX = "https://github.com/AleksGeckmo/irc-book-fetcher/"
+GITHUB_RELEASES_URL = "https://github.com/AleksGeckmo/irc-book-fetcher/releases/latest"
 
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 
 
-def _resolve_data_dir() -> Path:
-    """Use portable exe directory when writable; fall back to %LOCALAPPDATA% (e.g. Program Files)."""
-    if not getattr(sys, "frozen", False):
+def _resolve_data_dir(
+    *,
+    frozen: Optional[bool] = None,
+    exe_dir: Optional[Path] = None,
+    local_app_data: Optional[Path] = None,
+) -> Path:
+    """Keep config.json & catalog.db in %LOCALAPPDATA%\\IRCBookFetcher for frozen builds.
+
+    Automatically migrates existing config.json/catalog.db from next to the .exe
+    on first run. Users who create an empty `portable.txt` next to the .exe keep
+    portable storage.
+    """
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
+    if not is_frozen:
         return Path(__file__).resolve().parent.parent
-    exe_dir = Path(sys.executable).resolve().parent
-    probe = exe_dir / ".write_test"
+
+    app_dir = exe_dir if exe_dir is not None else Path(sys.executable).resolve().parent
+    if (app_dir / "portable.txt").exists():
+        probe = app_dir / ".write_test"
+        try:
+            probe.write_text("", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return app_dir
+        except OSError:
+            pass
+
+    base_root = local_app_data if local_app_data is not None else Path(os.environ.get("LOCALAPPDATA") or Path.home())
+    target = base_root / "IRCBookFetcher"
+    target.mkdir(parents=True, exist_ok=True)
+    for fname in ("config.json", "catalog.db", "catalog.db-wal", "catalog.db-shm"):
+        src = app_dir / fname
+        dst = target / fname
+        if src.exists() and not dst.exists():
+            try:
+                shutil.copy2(src, dst)
+            except OSError:
+                pass
+    return target
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _connect_ipv4_tls(host: str, port: int, bind_ip: Optional[str], timeout: float) -> Tuple[socket.socket, ssl.SSLSocket]:
+    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"Could not resolve IPv4 address for {host}")
+    target_ip = infos[0][4][0]
+    conn_kwargs: Dict[str, Any] = {"timeout": timeout}
+    if bind_ip:
+        conn_kwargs["source_address"] = (bind_ip, 0)
+    sock = socket.create_connection((target_ip, port), **conn_kwargs)
+    ctx = ssl.create_default_context()
+    ss = ctx.wrap_socket(sock, server_hostname=host)
+    ss.settimeout(timeout)
+    return sock, ss
+
+
+def _parse_semver(tag: str) -> Optional[Tuple[int, ...]]:
+    m = re.match(r"^\s*v?(\d+(?:\.\d+){1,3})", str(tag or ""))
+    if not m:
+        return None
+    return tuple(int(p) for p in m.group(1).split("."))
+
+
+def is_newer_version(latest_tag: str, current_version: str = APP_VERSION) -> bool:
+    latest = _parse_semver(latest_tag)
+    current = _parse_semver(current_version)
+    if not latest or not current:
+        return False
+    width = max(len(latest), len(current))
+    latest_p = latest + (0,) * (width - len(latest))
+    current_p = current + (0,) * (width - len(current))
+    return latest_p > current_p
+
+
+def fetch_latest_release(bind_ip: Optional[str], timeout: float = 5.0) -> dict:
+    """Query GitHub Releases API once over bind_ip (VPN-safe, AF_INET) and return structured status."""
+    sock = None
     try:
-        probe.write_text("", encoding="utf-8")
-        probe.unlink(missing_ok=True)
-        return exe_dir
-    except OSError:
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "IRCBookFetcher"
-        base.mkdir(parents=True, exist_ok=True)
-        return base
+        sock, ss = _connect_ipv4_tls("api.github.com", 443, bind_ip, timeout)
+        with ss:
+            ss.sendall(
+                b"GET /repos/AleksGeckmo/irc-book-fetcher/releases/latest HTTP/1.0\r\n"
+                b"Host: api.github.com\r\n"
+                b"User-Agent: IRCBookFetcher\r\n"
+                b"Accept: application/vnd.github+json\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            chunks: List[bytes] = []
+            total = 0
+            while True:
+                data = ss.recv(4096)
+                if not data:
+                    break
+                total += len(data)
+                if total > 131072:
+                    return {"status": "error", "error": "Response exceeded safe size limit."}
+                chunks.append(data)
+        raw = b"".join(chunks)
+        if b"\r\n\r\n" not in raw:
+            return {"status": "error", "error": "Invalid HTTP response from GitHub."}
+        header_bytes, body_bytes = raw.split(b"\r\n\r\n", 1)
+        status_line = header_bytes.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+        parts = status_line.split()
+        if len(parts) < 2 or parts[1] != "200":
+            return {"status": "error", "error": f"GitHub API returned: {status_line}"}
+        payload = json.loads(body_bytes.decode("utf-8", errors="replace"))
+        tag = str(payload.get("tag_name", "")).strip()
+        if not tag:
+            return {"status": "error", "error": "Release tag missing in GitHub response."}
+        if not is_newer_version(tag, APP_VERSION):
+            return {"status": "up_to_date", "tag_name": tag}
+        raw_html_url = str(payload.get("html_url") or "")
+        html_url = raw_html_url if raw_html_url.startswith(GITHUB_REPO_PREFIX) else GITHUB_RELEASES_URL
+        exe_url = ""
+        sha_url = ""
+        for asset in payload.get("assets") or []:
+            if not isinstance(asset, dict):
+                continue
+            aname = str(asset.get("name", "")).lower()
+            cand = str(asset.get("browser_download_url") or "")
+            safe_cand = cand if cand.startswith(GITHUB_REPO_PREFIX) else ""
+            if aname == "ircbookfetcher.exe":
+                exe_url = safe_cand
+            elif aname == "sha256sums.txt":
+                sha_url = safe_cand
+        return {
+            "status": "update",
+            "tag_name": tag,
+            "html_url": html_url,
+            "name": str(payload.get("name") or tag),
+            "body": str(payload.get("body") or ""),
+            "exe_url": exe_url,
+            "sha_url": sha_url,
+        }
+    except Exception as exc:
+        return {"status": "error", "error": str(exc).strip() or type(exc).__name__}
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def fetch_sha256_expected(sha_url: str, bind_ip: Optional[str], timeout: float = 6.0) -> Optional[str]:
+    """Fetch SHA256SUMS.txt over bind_ip (following GitHub redirects) and extract exe hash."""
+    if not sha_url.startswith(GITHUB_REPO_PREFIX):
+        return None
+    from urllib.parse import urlsplit
+
+    allowed_hosts = {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+    cur_url = sha_url
+    for _ in range(3):
+        parsed = urlsplit(cur_url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or host not in allowed_hosts:
+            return None
+        path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        sock = None
+        try:
+            sock, ss = _connect_ipv4_tls(host, 443, bind_ip, timeout)
+            with ss:
+                req = (
+                    f"GET {path} HTTP/1.0\r\n"
+                    f"Host: {host}\r\n"
+                    f"User-Agent: IRCBookFetcher\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii", errors="ignore")
+                ss.sendall(req)
+                chunks: List[bytes] = []
+                total = 0
+                while True:
+                    data = ss.recv(4096)
+                    if not data:
+                        break
+                    total += len(data)
+                    if total > 16384:
+                        return None
+                    chunks.append(data)
+        except Exception:
+            return None
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        raw = b"".join(chunks)
+        if b"\r\n\r\n" not in raw:
+            return None
+        hdr_bytes, body_bytes = raw.split(b"\r\n\r\n", 1)
+        hdr_lines = hdr_bytes.decode("ascii", errors="replace").split("\r\n")
+        parts = hdr_lines[0].split()
+        code = parts[1] if len(parts) >= 2 else ""
+        if code in ("301", "302", "303", "307", "308"):
+            loc = ""
+            for hl in hdr_lines[1:]:
+                if hl.lower().startswith("location:"):
+                    loc = hl.split(":", 1)[1].strip()
+                    break
+            if not loc:
+                return None
+            cur_url = loc
+            continue
+        if code != "200":
+            return None
+        text = body_bytes.decode("utf-8", errors="replace")
+        for line in text.splitlines():
+            if "ircbookfetcher.exe" in line.lower():
+                m = re.match(r"^\s*([0-9a-fA-F]{64})\b", line)
+                if m:
+                    return m.group(1).lower()
+        return None
+    return None
+
+
+def check_latest_release(bind_ip: Optional[str], timeout: float = 5.0) -> Optional[dict]:
+    """Query GitHub Releases API once over bind_ip (VPN-safe, silent on failure)."""
+    res = fetch_latest_release(bind_ip, timeout=timeout)
+    return res if res.get("status") == "update" else None
+
+
+def _set_portable_mode(
+    enable: bool,
+    *,
+    exe_dir: Path,
+    local_app_data: Path,
+) -> Tuple[bool, str]:
+    """Toggle portable.txt and copy config.json / catalog.db between exe_dir and %LOCALAPPDATA%."""
+    marker = exe_dir / "portable.txt"
+    local_dir = local_app_data / "IRCBookFetcher"
+    if enable:
+        probe = exe_dir / ".write_test"
+        try:
+            probe.write_text("", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+        except OSError as exc:
+            return False, f"Cannot enable Portable Mode because the app folder is read-only: {exc}"
+        try:
+            for fname in ("config.json", "catalog.db"):
+                src = local_dir / fname
+                dst = exe_dir / fname
+                if src.exists():
+                    shutil.copy2(src, dst)
+            marker.write_text("Portable mode enabled — settings and history are stored in this folder.\n", encoding="utf-8")
+            return True, f"Portable Mode enabled. Settings and history copied to:\n{exe_dir}\n\nRestart the app to apply."
+        except OSError as exc:
+            return False, f"Failed to enable Portable Mode: {exc}"
+    else:
+        try:
+            local_dir.mkdir(parents=True, exist_ok=True)
+            for fname in ("config.json", "catalog.db"):
+                src = exe_dir / fname
+                dst = local_dir / fname
+                if src.exists():
+                    shutil.copy2(src, dst)
+            marker.unlink(missing_ok=True)
+            return True, f"Portable Mode disabled. Settings and history copied to:\n{local_dir}\n\nRestart the app to apply."
+        except OSError as exc:
+            return False, f"Failed to disable Portable Mode: {exc}"
 
 
 DATA_DIR = _resolve_data_dir()
@@ -90,18 +355,15 @@ ASSETS_DIR = RESOURCE_DIR / "assets"
 ICON_PATH = ASSETS_DIR / "app.ico"
 THEME_DARK = "dark"
 THEME_LIGHT = "light"
-VALID_THEMES = (THEME_DARK, THEME_LIGHT)
 
 
 def _normalize_theme(value: Any) -> str:
     raw = str(value or "").strip().lower()
-    if raw in (THEME_LIGHT, "miku_light", "miku"):
-        return THEME_LIGHT
-    return THEME_DARK
+    return THEME_LIGHT if raw == THEME_LIGHT else THEME_DARK
 
 
 def _load_theme_pixmap(theme: str) -> QPixmap:
-    filename = "theme_light.jpg" if _normalize_theme(theme) == THEME_LIGHT else "theme_dark.png"
+    filename = "theme_light.jpg" if _normalize_theme(theme) == THEME_LIGHT else "theme_dark.jpg"
     path = ASSETS_DIR / filename
     if not path.exists():
         return QPixmap()
@@ -126,6 +388,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "queue_wait_timeout_seconds": 180,
     "transfer_stall_timeout_seconds": 30,
     "auto_extract_book_zips": True,
+    "auto_fallback_alt_bots": True,
+    "track_download_history": True,
+    "clean_saved_filenames": False,
+    "organize_by_author": False,
+    "notify_queue_complete": True,
+    "deprioritized_bots": [],
+    "check_for_updates": True,
+    "default_format_filter": "ALL",
+    "window_width": 0,
+    "window_height": 0,
     "theme": THEME_DARK,
     "saved_channels": [
         {
@@ -297,7 +569,7 @@ QComboBox {
     background-color: rgba(24, 18, 22, 195);
     border: 1px solid #3d2831;
     border-radius: 7px;
-    padding: 5px 10px;
+    padding: 5px 26px 5px 10px;
     color: #f3f0f2;
     min-width: 115px;
 }
@@ -306,8 +578,15 @@ QComboBox:hover {
     border-color: #e11d48;
 }
 QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
     border: none;
-    width: 22px;
+    width: 24px;
+}
+QComboBox::down-arrow {
+    image: url("__CHEVRON__");
+    width: 12px;
+    height: 8px;
 }
 QComboBox QAbstractItemView {
     background-color: #161215;
@@ -381,6 +660,34 @@ QPushButton#dangerBtn {
 }
 QPushButton#dangerBtn:hover {
     background-color: rgba(96, 22, 40, 225);
+}
+QPushButton#updatePill {
+    background-color: rgba(15, 38, 30, 215);
+    border: 1px solid rgba(52, 211, 153, 0.75);
+    border-radius: 11px;
+    padding: 3px 12px;
+    font-size: 8.5pt;
+    font-weight: 700;
+    color: #6ee7b7;
+}
+QPushButton#updatePill:hover {
+    background-color: rgba(22, 60, 46, 235);
+    border-color: #6ee7b7;
+    color: #a7f3d0;
+}
+QPushButton#highlightPromptBtn {
+    background-color: rgba(225, 29, 72, 0.24);
+    border: 1px solid #f43f5e;
+    border-radius: 11px;
+    padding: 3px 12px;
+    font-size: 8.5pt;
+    font-weight: 700;
+    color: #ffe4e6;
+}
+QPushButton#highlightPromptBtn:hover {
+    background-color: #e11d48;
+    border-color: #fb7185;
+    color: #ffffff;
 }
 QListWidget {
     background-color: rgba(12, 12, 15, 195);
@@ -495,7 +802,8 @@ QCheckBox::indicator {
 }
 QCheckBox::indicator:checked {
     background-color: #f43f5e;
-    border-color: #fb7185;
+    border: 1px solid #fb7185;
+    image: url("__CHECK__");
 }
 QMenu {
     background-color: #161215;
@@ -529,6 +837,31 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
     background: none;
     height: 0;
+}
+QScrollBar:horizontal {
+    background: rgba(12, 10, 13, 160);
+    height: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:horizontal {
+    background: #593240;
+    border-radius: 4px;
+    min-width: 28px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: #e11d48;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    background: none;
+    width: 0;
+}
+QToolTip {
+    background-color: #161215;
+    color: #f3f0f2;
+    border: 1px solid #4f2b38;
+    border-radius: 5px;
+    padding: 4px 8px;
 }
 """
 
@@ -670,7 +1003,7 @@ QComboBox {
     background-color: rgba(255, 255, 255, 200);
     border: 1px solid #a3cbcd;
     border-radius: 7px;
-    padding: 5px 10px;
+    padding: 5px 26px 5px 10px;
     color: #0f2429;
     min-width: 115px;
 }
@@ -679,8 +1012,15 @@ QComboBox:hover {
     border-color: #0d9488;
 }
 QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
     border: none;
-    width: 22px;
+    width: 24px;
+}
+QComboBox::down-arrow {
+    image: url("__CHEVRON__");
+    width: 12px;
+    height: 8px;
 }
 QComboBox QAbstractItemView {
     background-color: #f6fbfb;
@@ -754,6 +1094,34 @@ QPushButton#dangerBtn {
 }
 QPushButton#dangerBtn:hover {
     background-color: #fecaca;
+}
+QPushButton#updatePill {
+    background-color: rgba(220, 252, 231, 230);
+    border: 1px solid #16a34a;
+    border-radius: 11px;
+    padding: 3px 12px;
+    font-size: 8.5pt;
+    font-weight: 700;
+    color: #166534;
+}
+QPushButton#updatePill:hover {
+    background-color: rgba(187, 247, 208, 245);
+    border-color: #15803d;
+    color: #14532d;
+}
+QPushButton#highlightPromptBtn {
+    background-color: rgba(13, 148, 136, 0.16);
+    border: 1px solid #0d9488;
+    border-radius: 11px;
+    padding: 3px 12px;
+    font-size: 8.5pt;
+    font-weight: 700;
+    color: #0f5f59;
+}
+QPushButton#highlightPromptBtn:hover {
+    background-color: #0d9488;
+    border-color: #0f766e;
+    color: #ffffff;
 }
 QListWidget {
     background-color: rgba(255, 255, 255, 195);
@@ -868,7 +1236,8 @@ QCheckBox::indicator {
 }
 QCheckBox::indicator:checked {
     background-color: #0d9488;
-    border-color: #0f766e;
+    border: 1px solid #0f766e;
+    image: url("__CHECK__");
 }
 QMenu {
     background-color: #f6fbfb;
@@ -903,11 +1272,50 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
     background: none;
     height: 0;
 }
+QScrollBar:horizontal {
+    background: rgba(232, 243, 244, 165);
+    height: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:horizontal {
+    background: #8ec2c4;
+    border-radius: 4px;
+    min-width: 28px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: #0d9488;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    background: none;
+    width: 0;
+}
+QToolTip {
+    background-color: #f6fbfb;
+    color: #0f2429;
+    border: 1px solid #8ec2c4;
+    border-radius: 5px;
+    padding: 4px 8px;
+}
 """
 
 
 def _theme_stylesheet(theme: str) -> str:
-    return LIGHT_QSS if _normalize_theme(theme) == THEME_LIGHT else DARK_QSS
+    is_light = _normalize_theme(theme) == THEME_LIGHT
+    qss = LIGHT_QSS if is_light else DARK_QSS
+    chevron = (ASSETS_DIR / ("chevron_light.png" if is_light else "chevron_dark.png")).as_posix()
+    check = (ASSETS_DIR / "check_white.png").as_posix()
+    return qss.replace("__CHEVRON__", chevron).replace("__CHECK__", check)
+
+
+def _safe_open_path(parent: QWidget, target: Path, *, ensure_dir: bool = False) -> None:
+    try:
+        if ensure_dir and not target.exists():
+            target.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(str(target))  # type: ignore[attr-defined]
+    except OSError as exc:
+        QMessageBox.warning(parent, "Could Not Open Path", f"Failed to open:\n{target}\n\n{exc}")
 
 
 class ThemedCanvas(QWidget):
@@ -920,6 +1328,7 @@ class ThemedCanvas(QWidget):
         self._pixmap = QPixmap()
         self._scaled_pixmap = QPixmap()
         self._scaled_size = QSize()
+        self._scaled_dpr = 1.0
         self.set_theme(self._theme)
 
     def set_theme(self, theme: str) -> None:
@@ -927,6 +1336,7 @@ class ThemedCanvas(QWidget):
         self._pixmap = _load_theme_pixmap(self._theme)
         self._scaled_pixmap = QPixmap()
         self._scaled_size = QSize()
+        self._scaled_dpr = 1.0
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -935,18 +1345,29 @@ class ThemedCanvas(QWidget):
         bg = QColor("#edf4f6") if is_light else QColor("#090a0c")
         painter.fillRect(self.rect(), bg)
         if not self._pixmap.isNull():
-            if self._scaled_pixmap.isNull() or self._scaled_size != self.size():
-                self._scaled_pixmap = self._pixmap.scaled(
-                    self.size(),
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            if (
+                self._scaled_pixmap.isNull()
+                or self._scaled_size != self.size()
+                or abs(self._scaled_dpr - dpr) > 0.01
+            ):
+                target_px = QSize(max(1, int(round(self.width() * dpr))), max(1, int(round(self.height() * dpr))))
+                scaled_px = self._pixmap.scaled(
+                    target_px,
                     Qt.KeepAspectRatioByExpanding,
                     Qt.SmoothTransformation,
                 )
+                scaled_px.setDevicePixelRatio(dpr)
+                self._scaled_pixmap = scaled_px
                 self._scaled_size = self.size()
+                self._scaled_dpr = dpr
             scaled = self._scaled_pixmap
+            logical_w = scaled.width() / dpr
+            logical_h = scaled.height() / dpr
             painter.setOpacity(0.56 if is_light else 0.62)
-            x = self.width() - scaled.width()
-            y = (self.height() - scaled.height()) // 2
-            painter.drawPixmap(QRect(x, y, scaled.width(), scaled.height()), scaled)
+            x = int(round(self.width() - logical_w))
+            y = int(round((self.height() - logical_h) / 2))
+            painter.drawPixmap(QRect(x, y, int(round(logical_w)), int(round(logical_h))), scaled)
             painter.setOpacity(1.0)
             # Subtle left-side scrim so titles stay crisp while background art pops on the right
             scrim = QLinearGradient(0, 0, self.width() * 0.62, 0)
@@ -1021,13 +1442,20 @@ class EventBridge(QObject):
 class AppBackend:
     """In-process backend managing config, SQLite, Mullvad watcher, and asyncio IRC loop."""
 
-    def __init__(self, emit_cb) -> None:
+    def __init__(self, emit_cb, *, allow_update_check: bool = True, smoke_test: bool = False) -> None:
         self._emit_cb = emit_cb
+        self._smoke_test = smoke_test
         self._config_lock = threading.Lock()
+        self._vpn_state_lock = threading.Lock()
+        self._pending_portable_sync: Optional[Tuple[bool, Path, Path]] = None
         self.config = self._load_config()
-        self.store = CatalogStore(DB_PATH)
-        self.store.mark_interrupted_downloads()
-        self.vpn_status = resolve_network_interface(str(self.config.get("network_interface", INTERFACE_AUTO_VPN)))
+        self.store = CatalogStore(":memory:" if smoke_test else DB_PATH)
+        if not smoke_test:
+            self.store.mark_interrupted_downloads()
+            self.store.mark_interrupted_searches()
+        self.vpn_status = resolve_network_interface(str(self.config.get("network_interface") or INTERFACE_AUTO_VPN))
+        self._last_vpn_connected = self.vpn_status.connected
+        self._last_vpn_ip = self.vpn_status.ipv4
         self.engine = BookFetcherEngine(
             store=self.store,
             config_getter=self.get_config,
@@ -1042,6 +1470,16 @@ class AppBackend:
         self._vpn_thread = threading.Thread(target=self._watch_vpn, daemon=True)
         self._vpn_thread.start()
 
+        if allow_update_check and bool(self.config.get("check_for_updates", True)) and self.vpn_status.connected:
+            bind_ip = self.vpn_status.ipv4
+
+            def _check() -> None:
+                info = check_latest_release(bind_ip)
+                if info:
+                    self._emit("update_available", info)
+
+            threading.Thread(target=_check, daemon=True).start()
+
     def _emit(self, event: str, data: dict) -> None:
         try:
             self._emit_cb(event, data)
@@ -1053,17 +1491,19 @@ class AppBackend:
         self.loop.run_forever()
 
     def _watch_vpn(self) -> None:
-        prev_connected = self.vpn_status.connected
-        prev_ip = self.vpn_status.ipv4
         while not self._stop_event.wait(3.0):
-            iface_setting = str(self.get_config().get("network_interface", INTERFACE_AUTO_VPN))
+            iface_setting = str(self.get_config().get("network_interface") or INTERFACE_AUTO_VPN)
             status = resolve_network_interface(interface_setting=iface_setting)
             self.vpn_status = status
-            if status.connected != prev_connected or status.ipv4 != prev_ip:
-                prev_connected = status.connected
-                prev_ip = status.ipv4
+            with self._vpn_state_lock:
+                changed = (status.connected != self._last_vpn_connected) or (status.ipv4 != self._last_vpn_ip)
+                if changed:
+                    self._last_vpn_connected = status.connected
+                    self._last_vpn_ip = status.ipv4
+            if changed:
+                clear_exit_ip_cache()
                 self._emit("vpn_status", status.to_dict())
-                if not status.connected and self.engine.irc.state in ("connecting", "connected"):
+                if not status.connected:
                     self._emit(
                         "log",
                         {
@@ -1073,65 +1513,108 @@ class AppBackend:
                         },
                     )
                     self.loop.call_soon_threadsafe(self.engine.cancel_active_transfer)
+                    if self.engine.irc.state in ("connecting", "connected"):
+                        asyncio.run_coroutine_threadsafe(self.engine.irc.disconnect(), self.loop)
+                elif self.engine.irc.state in ("connecting", "connected"):
+                    self._emit(
+                        "log",
+                        {
+                            "level": "warn",
+                            "message": "VPN IP changed — resetting IRC connection to bind the new address.",
+                            "ts": time.time(),
+                        },
+                    )
                     asyncio.run_coroutine_threadsafe(self.engine.irc.disconnect(), self.loop)
 
     def _load_config(self) -> Dict[str, Any]:
         cfg = dict(DEFAULT_CONFIG)
         cfg["saved_channels"] = [dict(c) for c in DEFAULT_CONFIG["saved_channels"]]
-        loaded: Dict[str, Any] = {}
-        changed = False
-        if CONFIG_PATH.exists():
+        existed = CONFIG_PATH.exists()
+        changed = not existed
+        if existed:
             try:
                 raw_loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
                 if isinstance(raw_loaded, dict):
-                    loaded = raw_loaded
-                    cfg.update(loaded)
+                    for k, v in raw_loaded.items():
+                        if k in DEFAULT_CONFIG:
+                            cfg[k] = v
+                        else:
+                            changed = True
+                    if "network_interface" not in raw_loaded and raw_loaded.get("vpn_adapter_match"):
+                        cfg["network_interface"] = str(raw_loaded["vpn_adapter_match"])
+                        changed = True
+                else:
+                    raise ValueError("config root is not an object")
             except Exception:
-                pass
-        else:
+                try:
+                    shutil.copy2(CONFIG_PATH, CONFIG_PATH.with_name(CONFIG_PATH.name + ".corrupt"))
+                except OSError:
+                    pass
+                changed = True
+
+        try:
+            cfg["port"] = max(1, min(65535, int(cfg.get("port", 6697))))
+        except (TypeError, ValueError):
+            cfg["port"] = 6697
             changed = True
-        # Migrate legacy vpn_adapter_match -> network_interface smoothly
-        if "network_interface" not in loaded and loaded.get("vpn_adapter_match"):
-            cfg["network_interface"] = str(loaded["vpn_adapter_match"])
+        for int_key, lo, hi, default_val in (
+            ("join_settle_seconds", 0, 30, 6),
+            ("cooldown_seconds", 0, 120, 10),
+            ("search_timeout_seconds", 10, 300, 90),
+            ("queue_wait_timeout_seconds", 15, 600, 180),
+            ("transfer_stall_timeout_seconds", 10, 180, 30),
+            ("window_width", 0, 10000, 0),
+            ("window_height", 0, 10000, 0),
+        ):
+            try:
+                cfg[int_key] = max(lo, min(hi, int(cfg.get(int_key, default_val))))
+            except (TypeError, ValueError):
+                cfg[int_key] = default_val
+                changed = True
+        raw_iface = cfg.get("network_interface")
+        if not isinstance(raw_iface, str) or not raw_iface.strip():
+            cfg["network_interface"] = INTERFACE_AUTO_VPN
+            changed = True
+        if not str(cfg.get("download_dir") or "").strip():
+            cfg["download_dir"] = str(Path.home() / "Downloads" / "Books")
+            changed = True
+        if not isinstance(cfg.get("deprioritized_bots"), list):
+            cfg["deprioritized_bots"] = []
             changed = True
         if not isinstance(cfg.get("saved_channels"), list) or not cfg["saved_channels"]:
             cfg["saved_channels"] = [dict(c) for c in DEFAULT_CONFIG["saved_channels"]]
             changed = True
-        else:
-            existing_keys = {
-                (str(c.get("server", "")).lower(), str(c.get("channel", "")).lower())
-                for c in cfg["saved_channels"]
-                if isinstance(c, dict)
-            }
-            for builtin in DEFAULT_CONFIG["saved_channels"]:
-                key = (builtin["server"].lower(), builtin["channel"].lower())
-                if key not in existing_keys:
-                    cfg["saved_channels"].append(dict(builtin))
-                    existing_keys.add(key)
-                    changed = True
-        if changed:
-            CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        if changed and not self._smoke_test:
+            _atomic_write_json(CONFIG_PATH, cfg)
         return cfg
 
     def get_config(self) -> Dict[str, Any]:
         with self._config_lock:
             return dict(self.config)
 
-    def update_config(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+    def update_config(self, updates: Dict[str, Any], *, recheck_vpn: bool = True) -> Dict[str, Any]:
         with self._config_lock:
             for k, v in updates.items():
                 if k in DEFAULT_CONFIG:
                     self.config[k] = v
-            chan = str(self.config.get("channel", "#ebooks")).strip() or "#ebooks"
-            self.config["channel"] = chan if chan.startswith("#") else f"#{chan}"
-            CONFIG_PATH.write_text(json.dumps(self.config, indent=2), encoding="utf-8")
+            self.config["channel"] = _sanitize_channel(str(self.config.get("channel") or "#ebooks"))
+            if not isinstance(self.config.get("network_interface"), str) or not str(self.config.get("network_interface")).strip():
+                self.config["network_interface"] = INTERFACE_AUTO_VPN
+            if not str(self.config.get("download_dir") or "").strip():
+                self.config["download_dir"] = str(Path.home() / "Downloads" / "Books")
+            if not self._smoke_test:
+                _atomic_write_json(CONFIG_PATH, self.config)
             copy = dict(self.config)
-        self.recheck_vpn()
+        if recheck_vpn:
+            self.recheck_vpn()
         return copy
 
     def recheck_vpn(self) -> dict:
-        status = resolve_network_interface(str(self.get_config().get("network_interface", INTERFACE_AUTO_VPN)))
+        status = resolve_network_interface(str(self.get_config().get("network_interface") or INTERFACE_AUTO_VPN))
         self.vpn_status = status
+        with self._vpn_state_lock:
+            self._last_vpn_connected = status.connected
+            self._last_vpn_ip = status.ipv4
         d = status.to_dict()
         self._emit("vpn_status", d)
         return d
@@ -1175,34 +1658,78 @@ class AppBackend:
         except Exception:
             pass
         self._loop_thread.join(timeout=2.0)
+        self._vpn_thread.join(timeout=2.0)
         self.store.close()
+        if self._pending_portable_sync is not None:
+            enable, exe_dir, local_root = self._pending_portable_sync
+            _set_portable_mode(enable, exe_dir=exe_dir, local_app_data=local_root)
+            self._pending_portable_sync = None
+
+
+class _NoWheelSpinBox(QSpinBox):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        event.ignore()
+
+
+class _NoWheelComboBox(QComboBox):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        event.ignore()
 
 
 class SettingsDialog(QDialog):
+    update_check_done = Signal(dict)
+
     def __init__(self, parent: QWidget, backend: AppBackend) -> None:
         super().__init__(parent)
         self.backend = backend
         self.setWindowTitle("Settings")
-        self.setMinimumWidth(470)
+        scr = QApplication.primaryScreen()
+        screen_h = scr.availableGeometry().height() if scr is not None else 900
+        self.setMinimumWidth(680)
+        self.resize(700, min(720, max(500, screen_h - 60)))
+        self.setMaximumHeight(min(740, max(480, screen_h - 60)))
         _apply_dark_titlebar(self, dark=(getattr(parent, "theme", THEME_DARK) == THEME_DARK))
+        self.update_check_done.connect(self._on_update_check_done)
 
         cfg = backend.get_config()
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 20, 20, 20)
-        root.setSpacing(14)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(12)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea, QWidget#settingsBody { background: transparent; }")
+        body_widget = QWidget()
+        body_widget.setObjectName("settingsBody")
+        body_lay = QVBoxLayout(body_widget)
+        body_lay.setContentsMargins(0, 0, 12, 0)
+        body_lay.setSpacing(10)
 
         form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         form.setSpacing(10)
 
         self.server = QLineEdit(str(cfg.get("server", "")))
-        self.port = QSpinBox()
+        self.port = _NoWheelSpinBox()
         self.port.setRange(1, 65535)
         self.port.setValue(int(cfg.get("port", 6697)))
         self.channel = QLineEdit(str(cfg.get("channel", "#ebooks")))
         self.search_prefix = QLineEdit(str(cfg.get("search_prefix", "@search")))
 
         iface_row = QHBoxLayout()
-        self.iface_combo = QComboBox()
+        self.iface_combo = _NoWheelComboBox()
+        self.iface_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.iface_combo.setMinimumContentsLength(18)
         self._saved_iface = str(cfg.get("network_interface", INTERFACE_AUTO_VPN))
         self._populate_interfaces()
         refresh_btn = QPushButton("Refresh")
@@ -1213,23 +1740,23 @@ class SettingsDialog(QDialog):
         self.custom_nick = QLineEdit(str(cfg.get("custom_nick", "")))
         self.custom_nick.setPlaceholderText("Used only when Randomize Identity is off")
 
-        self.cooldown = QSpinBox()
+        self.cooldown = _NoWheelSpinBox()
         self.cooldown.setRange(0, 120)
         self.cooldown.setSuffix(" s")
         self.cooldown.setValue(int(cfg.get("cooldown_seconds", 10)))
-        self.join_settle = QSpinBox()
+        self.join_settle = _NoWheelSpinBox()
         self.join_settle.setRange(0, 30)
         self.join_settle.setSuffix(" s")
         self.join_settle.setValue(int(cfg.get("join_settle_seconds", 6)))
-        self.search_timeout = QSpinBox()
+        self.search_timeout = _NoWheelSpinBox()
         self.search_timeout.setRange(10, 300)
         self.search_timeout.setSuffix(" s")
         self.search_timeout.setValue(int(cfg.get("search_timeout_seconds", 90)))
-        self.queue_timeout = QSpinBox()
+        self.queue_timeout = _NoWheelSpinBox()
         self.queue_timeout.setRange(15, 600)
         self.queue_timeout.setSuffix(" s")
         self.queue_timeout.setValue(int(cfg.get("queue_wait_timeout_seconds", 180)))
-        self.stall_timeout = QSpinBox()
+        self.stall_timeout = _NoWheelSpinBox()
         self.stall_timeout.setRange(10, 180)
         self.stall_timeout.setSuffix(" s")
         self.stall_timeout.setValue(int(cfg.get("transfer_stall_timeout_seconds", 30)))
@@ -1257,7 +1784,7 @@ class SettingsDialog(QDialog):
         form.addRow("Search Timeout", self.search_timeout)
         form.addRow("Bot Queue Timeout", self.queue_timeout)
         form.addRow("Transfer Stall Timeout", self.stall_timeout)
-        root.addLayout(form)
+        body_lay.addLayout(form)
 
         self.use_tls = QCheckBox("Use TLS (recommended for IRCHighWay)")
         self.use_tls.setChecked(bool(cfg.get("use_tls", True)))
@@ -1269,14 +1796,98 @@ class SettingsDialog(QDialog):
         self.randomize_id.setChecked(bool(cfg.get("randomize_identity", True)))
         self.auto_retry = QCheckBox("Auto-retry search once if no bot responds after 25s")
         self.auto_retry.setChecked(bool(cfg.get("auto_retry_search", True)))
+        self.auto_fallback = QCheckBox("Auto-fallback to alternate bots if primary bot fails")
+        self.auto_fallback.setChecked(bool(cfg.get("auto_fallback_alt_bots", True)))
         self.auto_extract = QCheckBox("Auto-extract single-book ZIP archives")
         self.auto_extract.setChecked(bool(cfg.get("auto_extract_book_zips", True)))
-        root.addWidget(self.use_tls)
-        root.addWidget(self.verify_tls)
-        root.addWidget(self.verify_mullvad_exit)
-        root.addWidget(self.randomize_id)
-        root.addWidget(self.auto_retry)
-        root.addWidget(self.auto_extract)
+        self.clean_filenames = QCheckBox("Clean saved filenames (save as Author - Title.ext)")
+        self.clean_filenames.setChecked(bool(cfg.get("clean_saved_filenames", False)))
+        self.org_by_author = QCheckBox("Organize downloads into Author/ subfolders")
+        self.org_by_author.setChecked(bool(cfg.get("organize_by_author", False)))
+        self.notify_complete = QCheckBox("Flash taskbar when download queue finishes")
+        self.notify_complete.setChecked(bool(cfg.get("notify_queue_complete", True)))
+
+        track_row = QHBoxLayout()
+        self.track_history = QCheckBox("Mark downloaded books (✓; local log, no disk scan)")
+        self.track_history.setChecked(bool(cfg.get("track_download_history", True)))
+        hist_count = len(backend.store.get_downloaded_keys())
+        open_log_dir_btn = QPushButton("Open Data Folder")
+        open_log_dir_btn.setToolTip(f"Open data folder ({DATA_DIR})")
+        open_log_dir_btn.clicked.connect(lambda: _safe_open_path(self, DATA_DIR, ensure_dir=True))
+        self._wipe_log_btn = QPushButton(f"Wipe Download Log ({hist_count})")
+        self._wipe_log_btn.setObjectName("dangerBtn")
+        self._wipe_log_btn.setEnabled(hist_count > 0)
+        self._wipe_log_btn.clicked.connect(self._clear_download_history)
+        track_row.addWidget(self.track_history, 1)
+        track_row.addWidget(open_log_dir_btn)
+        track_row.addWidget(self._wipe_log_btn)
+
+        search_count = backend.store.count_searches()
+        search_row = QHBoxLayout()
+        self._search_hist_lbl = QLabel(f"Saved past searches: {search_count}")
+        self._search_hist_lbl.setObjectName("muted")
+        self._wipe_searches_btn = QPushButton(f"Wipe Search History ({search_count})")
+        self._wipe_searches_btn.setObjectName("dangerBtn")
+        self._wipe_searches_btn.setEnabled(search_count > 0)
+        self._wipe_searches_btn.clicked.connect(self._clear_search_history)
+        search_row.addWidget(self._search_hist_lbl, 1)
+        search_row.addWidget(self._wipe_searches_btn)
+
+        dep_bots = list(cfg.get("deprioritized_bots") or [])
+        dep_row = QHBoxLayout()
+        self.dep_lbl = QLabel(f"Deprioritized bots: {len(dep_bots)}")
+        self.dep_lbl.setObjectName("muted")
+        reset_dep_btn = QPushButton("Reset")
+        reset_dep_btn.setEnabled(bool(dep_bots))
+        reset_dep_btn.clicked.connect(self._reset_deprioritized_bots)
+        self._reset_dep_btn = reset_dep_btn
+        dep_row.addWidget(self.dep_lbl, 1)
+        dep_row.addWidget(reset_dep_btn)
+
+        upd_row = QHBoxLayout()
+        self.check_updates = QCheckBox("Check for updates on launch (via bound VPN interface)")
+        self.check_updates.setChecked(bool(cfg.get("check_for_updates", True)))
+        self.check_now_btn = QPushButton("Check Now")
+        self.check_now_btn.clicked.connect(self._on_check_now_clicked)
+        upd_row.addWidget(self.check_updates, 1)
+        upd_row.addWidget(self.check_now_btn)
+
+        is_frozen = bool(getattr(sys, "frozen", False))
+        exe_dir = Path(sys.executable).resolve().parent if is_frozen else Path(__file__).resolve().parent.parent
+        self._initial_portable = is_frozen and (DATA_DIR.resolve() == exe_dir.resolve())
+        self.portable_mode = QCheckBox("Portable Mode (store settings && history next to the .exe)")
+        self.portable_mode.setChecked(self._initial_portable)
+        if not is_frozen:
+            self.portable_mode.setEnabled(False)
+            self.portable_mode.setToolTip("Applies to the standalone IRCBookFetcher.exe build.")
+        portable_hint = QLabel(
+            "Upsides: everything stays in one folder (easy USB/backup). "
+            "Downsides: if you move the .exe or download a new copy into another folder, "
+            "it won't see your settings unless you replace the old .exe in place. "
+            "Won't work in read-only folders like Program Files."
+        )
+        portable_hint.setObjectName("muted")
+        portable_hint.setWordWrap(True)
+        body_lay.addWidget(self.use_tls)
+        body_lay.addWidget(self.verify_tls)
+        body_lay.addWidget(self.verify_mullvad_exit)
+        body_lay.addWidget(self.randomize_id)
+        body_lay.addWidget(self.auto_retry)
+        body_lay.addWidget(self.auto_fallback)
+        body_lay.addWidget(self.auto_extract)
+        body_lay.addWidget(self.clean_filenames)
+        body_lay.addWidget(self.org_by_author)
+        body_lay.addWidget(self.notify_complete)
+        body_lay.addLayout(track_row)
+        body_lay.addLayout(search_row)
+        body_lay.addLayout(dep_row)
+        body_lay.addLayout(upd_row)
+        body_lay.addWidget(self.portable_mode)
+        body_lay.addWidget(portable_hint)
+        body_lay.addStretch()
+
+        scroll.setWidget(body_widget)
+        root.addWidget(scroll, 1)
 
         btns = QHBoxLayout()
         btns.addStretch()
@@ -1309,6 +1920,112 @@ class SettingsDialog(QDialog):
                 self.iface_combo.setCurrentIndex(i)
                 break
 
+    def _on_check_now_clicked(self) -> None:
+        selected_iface = str(self.iface_combo.currentData() or INTERFACE_AUTO_VPN)
+        vpn = resolve_network_interface(selected_iface)
+        if not vpn.connected:
+            QMessageBox.warning(self, "Network Interface Locked", vpn.error or "Selected interface is disconnected.")
+            return
+        bind_ip = vpn.ipv4
+        self.check_now_btn.setEnabled(False)
+        self.check_now_btn.setText("Checking…")
+
+        def _worker() -> None:
+            res = fetch_latest_release(bind_ip)
+            try:
+                self.update_check_done.emit(res)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_check_done(self, res: dict) -> None:
+        if not self.isVisible():
+            return
+        self.check_now_btn.setEnabled(True)
+        self.check_now_btn.setText("Check Now")
+        status = res.get("status")
+        if status == "update":
+            parent = self.parent()
+            if isinstance(parent, MainWindow):
+                parent._on_update_available(res)
+                parent._show_update_dialog()
+            else:
+                QMessageBox.information(self, "Update Available", f"Version {res.get('tag_name')} is available.")
+        elif status == "up_to_date":
+            QMessageBox.information(self, "Up to Date", f"You're running the latest version (v{APP_VERSION}).")
+        else:
+            QMessageBox.warning(
+                self,
+                "Update Check Failed",
+                f"Could not check for updates: {res.get('error') or 'network error'}",
+            )
+
+    def _clear_download_history(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Clear Download History?",
+            "This clears the local log used for ✓ 'already downloaded' badges.\n"
+            "Your downloaded files on disk are NOT touched.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        removed = self.backend.store.clear_download_history()
+        self._wipe_log_btn.setText("Wipe Download Log (0)")
+        self._wipe_log_btn.setEnabled(False)
+        parent = self.parent()
+        if isinstance(parent, MainWindow):
+            parent.downloaded_keys.clear()
+            parent._render_catalog()
+        QMessageBox.information(
+            self,
+            "Download Log Wiped",
+            f"Cleared {removed} entry/entries from the local download log.",
+        )
+
+    def _clear_search_history(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Wipe Search History?",
+            "This removes all saved past searches and cached results.\n"
+            "Your downloaded files and download log are NOT touched.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        removed = self.backend.store.clear_all_searches()
+        self._search_hist_lbl.setText("Saved past searches: 0")
+        self._wipe_searches_btn.setText("Wipe Search History (0)")
+        self._wipe_searches_btn.setEnabled(False)
+        parent = self.parent()
+        if isinstance(parent, MainWindow):
+            parent.searches = []
+            parent.active_search_id = None
+            parent.raw_entries = []
+            parent.deduped_entries = []
+            parent.entries_by_trigger.clear()
+            parent.deduped_by_trigger.clear()
+            parent.visible_by_trigger.clear()
+            parent.selected_triggers.clear()
+            parent._render_history()
+            parent._render_catalog()
+        QMessageBox.information(
+            self,
+            "Search History Wiped",
+            f"Cleared {removed} saved search(es).",
+        )
+
+    def _reset_deprioritized_bots(self) -> None:
+        self.backend.update_config({"deprioritized_bots": []}, recheck_vpn=False)
+        self.dep_lbl.setText("Deprioritized bots: 0")
+        self._reset_dep_btn.setEnabled(False)
+        parent = self.parent()
+        if isinstance(parent, MainWindow):
+            parent._rededupe_and_render()
+
     def _browse(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Choose Library Folder", self.download_dir.text())
         if chosen:
@@ -1317,8 +2034,8 @@ class SettingsDialog(QDialog):
     def _save(self) -> None:
         server = self.server.text().strip()
         download_dir = self.download_dir.text().strip()
-        if not server:
-            QMessageBox.warning(self, "Invalid Settings", "IRC Server cannot be empty.")
+        if not server or any(ch.isspace() for ch in server):
+            QMessageBox.warning(self, "Invalid Settings", "IRC Server cannot be empty or contain spaces.")
             return
         if not download_dir:
             QMessageBox.warning(self, "Invalid Settings", "Library Folder cannot be empty.")
@@ -1326,6 +2043,7 @@ class SettingsDialog(QDialog):
 
         prev = self.backend.get_config()
         new_iface = str(self.iface_combo.currentData() or INTERFACE_AUTO_VPN)
+        iface_changed = str(prev.get("network_interface", INTERFACE_AUTO_VPN)) != new_iface
         if new_iface == INTERFACE_ANY and str(prev.get("network_interface", INTERFACE_AUTO_VPN)) != INTERFACE_ANY:
             answer = QMessageBox.warning(
                 self,
@@ -1340,20 +2058,26 @@ class SettingsDialog(QDialog):
                 return
         new_port = int(self.port.value())
         new_tls = self.use_tls.isChecked()
+        new_rand = self.randomize_id.isChecked()
+        new_nick = _sanitize_custom_nick(self.custom_nick.text().strip())
         target_changed = (
             str(prev.get("server", "")).strip().lower() != server.lower()
             or int(prev.get("port", 6697)) != new_port
             or bool(prev.get("use_tls", True)) != new_tls
+            or (new_tls and bool(prev.get("verify_tls_cert", False)) != self.verify_tls.isChecked())
+            or bool(prev.get("randomize_identity", True)) != new_rand
+            or (not new_rand and _sanitize_custom_nick(str(prev.get("custom_nick", ""))) != new_nick)
+            or iface_changed
         )
         self.backend.update_config(
             {
                 "server": server,
                 "port": new_port,
-                "channel": self.channel.text().strip() or "#ebooks",
+                "channel": _sanitize_channel(self.channel.text().strip() or "#ebooks"),
                 "search_prefix": self.search_prefix.text().strip() or "@search",
                 "download_dir": download_dir,
                 "network_interface": new_iface,
-                "custom_nick": self.custom_nick.text().strip(),
+                "custom_nick": new_nick,
                 "join_settle_seconds": int(self.join_settle.value()),
                 "cooldown_seconds": int(self.cooldown.value()),
                 "search_timeout_seconds": int(self.search_timeout.value()),
@@ -1362,13 +2086,46 @@ class SettingsDialog(QDialog):
                 "use_tls": new_tls,
                 "verify_tls_cert": self.verify_tls.isChecked(),
                 "verify_mullvad_exit_ip": self.verify_mullvad_exit.isChecked(),
-                "randomize_identity": self.randomize_id.isChecked(),
+                "randomize_identity": new_rand,
                 "auto_retry_search": self.auto_retry.isChecked(),
+                "auto_fallback_alt_bots": self.auto_fallback.isChecked(),
                 "auto_extract_book_zips": self.auto_extract.isChecked(),
+                "clean_saved_filenames": self.clean_filenames.isChecked(),
+                "organize_by_author": self.org_by_author.isChecked(),
+                "notify_queue_complete": self.notify_complete.isChecked(),
+                "track_download_history": self.track_history.isChecked(),
+                "check_for_updates": self.check_updates.isChecked(),
             }
         )
+        if iface_changed:
+            self.backend.loop.call_soon_threadsafe(self.backend.engine.cancel_active_transfer)
         if target_changed:
             self.backend.disconnect_irc()
+        if getattr(sys, "frozen", False) and self.portable_mode.isChecked() != self._initial_portable:
+            active_dl = any(
+                d.get("status") in ("queued", "requesting", "waiting_bot", "downloading")
+                for d in self.backend.store.list_downloads(limit=100)
+            )
+            if self.backend.engine.search_state.get("active") or active_dl:
+                QMessageBox.warning(
+                    self,
+                    "Transfers Active",
+                    "Please wait for or cancel active searches/downloads before toggling Portable Mode.",
+                )
+            else:
+                self.backend.store.checkpoint()
+                exe_dir = Path(sys.executable).resolve().parent
+                local_root = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+                ok, msg = _set_portable_mode(
+                    self.portable_mode.isChecked(),
+                    exe_dir=exe_dir,
+                    local_app_data=local_root,
+                )
+                if ok:
+                    self.backend._pending_portable_sync = (self.portable_mode.isChecked(), exe_dir, local_root)
+                    QMessageBox.information(self, "Portable Mode Updated", msg)
+                else:
+                    QMessageBox.warning(self, "Portable Mode Error", msg)
         self.accept()
 
 
@@ -1412,7 +2169,7 @@ class ChannelsDialog(QDialog):
         form.setSpacing(10)
         self.name = QLineEdit()
         self.server = QLineEdit()
-        self.port = QSpinBox()
+        self.port = _NoWheelSpinBox()
         self.port.setRange(1, 65535)
         self.port.setValue(6697)
         self.channel = QLineEdit()
@@ -1474,11 +2231,13 @@ class ChannelsDialog(QDialog):
     def _save(self) -> None:
         srv = self.server.text().strip()
         chan = self.channel.text().strip()
-        if not srv or not chan:
-            QMessageBox.warning(self, "Missing Fields", "Server and Channel are required.")
+        if not srv or any(ch.isspace() for ch in srv):
+            QMessageBox.warning(self, "Missing Fields", "A valid Server (no spaces) is required.")
             return
-        if not chan.startswith("#"):
-            chan = f"#{chan}"
+        if not chan or chan == "#":
+            QMessageBox.warning(self, "Missing Fields", "A valid Channel name (e.g. #ebooks) is required.")
+            return
+        chan = _sanitize_channel(chan)
         preset = {
             "name": self.name.text().strip() or f"{srv} {chan}",
             "server": srv,
@@ -1493,7 +2252,7 @@ class ChannelsDialog(QDialog):
             self.channels[row] = preset
         else:
             self.channels.append(preset)
-        self.backend.update_config({"saved_channels": list(self.channels)})
+        self.backend.update_config({"saved_channels": list(self.channels)}, recheck_vpn=False)
         self._refresh()
         self.on_changed(preset)
 
@@ -1505,7 +2264,7 @@ class ChannelsDialog(QDialog):
             QMessageBox.information(self, "Keep One Preset", "At least one saved channel is required.")
             return
         del self.channels[row]
-        self.backend.update_config({"saved_channels": list(self.channels)})
+        self.backend.update_config({"saved_channels": list(self.channels)}, recheck_vpn=False)
         self._refresh()
         self.on_changed(None)
 
@@ -1548,6 +2307,9 @@ class AltBotsDialog(QDialog):
             sz.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             self.table.setItem(r, 2, sz)
             self.table.setItem(r, 3, QTableWidgetItem(str(c.get("raw_trigger", ""))))
+        if self.copies:
+            self.table.selectRow(0)
+        self.table.cellDoubleClicked.connect(lambda _r, _c: self._dl())
         layout.addWidget(self.table, 1)
 
         btns = QHBoxLayout()
@@ -1569,11 +2331,20 @@ class AltBotsDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self) -> None:
+    _sha_verify_done = Signal(object, object, str, str, object, str)
+
+    def __init__(self, *, allow_update_check: bool = True, smoke_test: bool = False) -> None:
         super().__init__()
+        self._smoke_test = smoke_test
+        self._update_info: Optional[dict] = None
+        self._sha_verify_done.connect(self._on_sha_verify_done)
         self.bridge = EventBridge()
         self.bridge.event_received.connect(self._handle_event)
-        self.backend = AppBackend(self.bridge.event_received.emit)
+        self.backend = AppBackend(
+            self.bridge.event_received.emit,
+            allow_update_check=allow_update_check,
+            smoke_test=smoke_test,
+        )
 
         self.searches: List[dict] = []
         self.active_search_id: Optional[int] = None
@@ -1581,6 +2352,11 @@ class MainWindow(QMainWindow):
         self.deduped_entries: List[dict] = []
         self.visible_entries: List[dict] = []
         self.entries_by_trigger: Dict[str, dict] = {}
+        self.deduped_by_trigger: Dict[str, dict] = {}
+        self.visible_by_trigger: Dict[str, dict] = {}
+        self.downloaded_keys: Set[str] = set()
+        self._prev_active_dl_count: int = 0
+        self._prev_done_dl_count: int = 0
         self.selected_triggers: Set[str] = set()
         self.downloads: List[dict] = []
         self.progress_map: Dict[int, dict] = {}
@@ -1596,16 +2372,30 @@ class MainWindow(QMainWindow):
         if ICON_PATH.exists():
             self.setWindowIcon(QIcon(str(ICON_PATH)))
 
-        screen = QApplication.primaryScreen().availableGeometry()
-        w = min(1240, max(960, int(screen.width() * 0.85)))
-        h = min(820, max(640, int(screen.height() * 0.85)))
+        cfg_init = self.backend.get_config()
+        scr = QApplication.primaryScreen()
+        screen_w = scr.availableGeometry().width() if scr is not None else 1280
+        screen_h = scr.availableGeometry().height() if scr is not None else 800
+        saved_w = int(cfg_init.get("window_width") or 0)
+        saved_h = int(cfg_init.get("window_height") or 0)
+        if saved_w >= 880 and saved_h >= 600:
+            w = min(screen_w, max(880, saved_w))
+            h = min(screen_h, max(600, saved_h))
+        else:
+            w = min(1240, max(960, int(screen_w * 0.85)))
+            h = min(820, max(640, int(screen_h * 0.85)))
         self.resize(w, h)
         self.setMinimumSize(880, 600)
-        self.theme: str = _normalize_theme(self.backend.get_config().get("theme", THEME_DARK))
+        self.theme: str = _normalize_theme(cfg_init.get("theme", THEME_DARK))
         _apply_dark_titlebar(self, dark=(self.theme == THEME_DARK))
 
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(120)
+        self._filter_timer.timeout.connect(self._render_catalog)
+
         self._build_ui()
-        self._apply_theme(self.theme, persist=False)
+        self._apply_theme(self.theme, persist=False, initial=True)
         self._bind_shortcuts()
         self._load_initial_data()
 
@@ -1738,6 +2528,12 @@ class MainWindow(QMainWindow):
         self.notice_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.notice_lbl.setWordWrap(True)
         st_row.addWidget(self.notice_lbl, 1)
+        self.try_other_chan_btn = QPushButton("")
+        self.try_other_chan_btn.setObjectName("highlightPromptBtn")
+        self.try_other_chan_btn.setCursor(Qt.PointingHandCursor)
+        self.try_other_chan_btn.setVisible(False)
+        self.try_other_chan_btn.clicked.connect(self._on_try_other_channel)
+        st_row.addWidget(self.try_other_chan_btn)
         sc.addLayout(st_row)
 
         main.addWidget(search_card)
@@ -1756,7 +2552,7 @@ class MainWindow(QMainWindow):
         toolbar.setSpacing(8)
         self.filter_input = QLineEdit()
         self.filter_input.setPlaceholderText("Filter results… (multi-word, Ctrl+F)")
-        self.filter_input.textChanged.connect(self._render_catalog)
+        self.filter_input.textChanged.connect(lambda _t: self._filter_timer.start())
         toolbar.addWidget(self.filter_input, 1)
 
         self.format_combo = QComboBox()
@@ -1778,12 +2574,12 @@ class MainWindow(QMainWindow):
         self.bot_combo = QComboBox()
         self.bot_combo.setMinimumWidth(120)
         self.bot_combo.addItem("All Bots")
-        self.bot_combo.currentTextChanged.connect(self._render_catalog)
+        self.bot_combo.currentTextChanged.connect(self._on_bot_or_dedupe_changed)
         toolbar.addWidget(self.bot_combo)
 
         self.dedupe_cb = QCheckBox("Deduplicate")
         self.dedupe_cb.setChecked(True)
-        self.dedupe_cb.toggled.connect(self._render_catalog)
+        self.dedupe_cb.toggled.connect(self._on_bot_or_dedupe_changed)
         toolbar.addWidget(self.dedupe_cb)
 
         self.count_badge = QLabel("0 books")
@@ -1882,6 +2678,8 @@ class MainWindow(QMainWindow):
         self.dl_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.dl_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.dl_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.dl_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.dl_table.customContextMenuRequested.connect(self._on_download_context_menu)
         self.dl_table.cellDoubleClicked.connect(self._on_download_double_click)
         dhdr = self.dl_table.horizontalHeader()
         dhdr.setHighlightSections(False)
@@ -1891,8 +2689,8 @@ class MainWindow(QMainWindow):
         self.dl_table.setColumnWidth(1, 115)
         dhdr.setSectionResizeMode(2, QHeaderView.Fixed)
         self.dl_table.setColumnWidth(2, 110)
-        dhdr.setSectionResizeMode(3, QHeaderView.Fixed)
-        self.dl_table.setColumnWidth(3, 165)
+        dhdr.setSectionResizeMode(3, QHeaderView.Interactive)
+        self.dl_table.setColumnWidth(3, 255)
         dhdr.setSectionResizeMode(4, QHeaderView.Stretch)
         dl_lay.addWidget(self.dl_table, 1)
 
@@ -1901,11 +2699,21 @@ class MainWindow(QMainWindow):
         log_tab = QWidget()
         log_lay = QVBoxLayout(log_tab)
         log_lay.setContentsMargins(10, 8, 10, 8)
+        log_lay.setSpacing(6)
+        log_top = QHBoxLayout()
+        log_top.addStretch()
+        copy_log_btn = QPushButton("Copy Log")
+        copy_log_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.log_view.toPlainText()))
+        clear_log_btn = QPushButton("Clear Log")
+        clear_log_btn.clicked.connect(lambda: self.log_view.clear())
+        log_top.addWidget(copy_log_btn)
+        log_top.addWidget(clear_log_btn)
+        log_lay.addLayout(log_top)
         self.log_view = QPlainTextEdit()
         self.log_view.setObjectName("logView")
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(300)
-        log_lay.addWidget(self.log_view)
+        log_lay.addWidget(self.log_view, 1)
         self.tabs.addTab(log_tab, "Activity Log")
 
         splitter.addWidget(self.tabs)
@@ -1915,31 +2723,189 @@ class MainWindow(QMainWindow):
 
         main.addWidget(splitter, 1)
 
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 0, 0, 0)
+        self.update_btn = QPushButton("")
+        self.update_btn.setObjectName("updatePill")
+        self.update_btn.setCursor(Qt.PointingHandCursor)
+        self.update_btn.setVisible(False)
+        self.update_btn.clicked.connect(self._show_update_dialog)
+        footer.addWidget(self.update_btn)
+        footer.addStretch()
         ver_lbl = QLabel(f"v{APP_VERSION}")
         ver_lbl.setObjectName("versionLabel")
         ver_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        main.addWidget(ver_lbl)
+        footer.addWidget(ver_lbl)
+        main.addLayout(footer)
+
+    def _show_update_dialog(self) -> None:
+        info = self._update_info or {}
+        latest = info.get("tag_name", "newer version")
+        url = str(info.get("html_url") or GITHUB_RELEASES_URL)
+        exe_url = str(info.get("exe_url") or url)
+        sha_url = str(info.get("sha_url") or "")
+        notes_md = str(info.get("body") or "").strip() or "_No release notes provided._"
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Update Available — {latest}")
+        dlg.setMinimumSize(540, 420)
+        _apply_dark_titlebar(dlg, dark=(self.theme == THEME_DARK))
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(10)
+
+        msg = QLabel(
+            f"<b>IRC Book Fetcher {html.escape(str(latest))} is available</b> (you're running v{html.escape(APP_VERSION)}).<br>"
+            f"Your settings and history are stored in <code>{html.escape(str(DATA_DIR))}</code>."
+        )
+        msg.setWordWrap(True)
+        lay.addWidget(msg)
+
+        notes_lbl = QLabel("WHAT'S CHANGED")
+        notes_lbl.setObjectName("sectionLabel")
+        lay.addWidget(notes_lbl)
+
+        notes_view = QTextBrowser()
+        notes_view.setOpenExternalLinks(False)
+        notes_view.anchorClicked.connect(
+            lambda qurl: webbrowser.open(qurl.toString()) if qurl.scheme().lower() == "https" else None
+        )
+        notes_view.setMarkdown(notes_md)
+        notes_view.setStyleSheet(
+            "QTextBrowser { background-color: rgba(16,16,20,180); border: 1px solid #3f3f48; border-radius: 6px; padding: 8px; }"
+            if self.theme == THEME_DARK
+            else "QTextBrowser { background-color: rgba(255,255,255,220); border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px; color: #0f2429; }"
+        )
+        lay.addWidget(notes_view, 1)
+
+        tip = QLabel("To update, download the new <b>IRCBookFetcher.exe</b> and replace your old copy.")
+        tip.setObjectName("muted")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+        btns = QHBoxLayout()
+        open_app_btn = QPushButton("Open App Folder")
+        app_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
+        open_app_btn.clicked.connect(lambda: _safe_open_path(dlg, app_dir, ensure_dir=False))
+        verify_btn = QPushButton("Verify Downloaded .exe…")
+        verify_btn.clicked.connect(lambda: self._verify_exe_sha256(dlg, sha_url, verify_btn))
+        open_rel_btn = QPushButton("GitHub Release")
+        open_rel_btn.clicked.connect(lambda: webbrowser.open(url))
+        dl_btn = QPushButton("Download IRCBookFetcher.exe")
+        dl_btn.setObjectName("primaryBtn")
+        dl_btn.clicked.connect(lambda: webbrowser.open(exe_url))
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(dlg.accept)
+        btns.addWidget(open_app_btn)
+        btns.addWidget(verify_btn)
+        btns.addWidget(open_rel_btn)
+        btns.addStretch()
+        btns.addWidget(close_btn)
+        btns.addWidget(dl_btn)
+        lay.addLayout(btns)
+        dlg.exec()
+
+    def _verify_exe_sha256(self, parent_dlg: QDialog, sha_url: str, verify_btn: QPushButton) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            parent_dlg,
+            "Select Downloaded IRCBookFetcher.exe",
+            str(Path.home() / "Downloads"),
+            "Executables (*.exe)",
+        )
+        if not chosen:
+            return
+        verify_btn.setEnabled(False)
+        verify_btn.setText("Verifying…")
+        bind_ip = self.backend.vpn_status.ipv4 if self.backend.vpn_status.connected else None
+
+        def _worker() -> None:
+            try:
+                h = hashlib.sha256()
+                with open(chosen, "rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                digest = h.hexdigest()
+            except OSError as exc:
+                self._sha_verify_done.emit(parent_dlg, verify_btn, chosen, "", None, f"Could not read file: {exc}")
+                return
+            expected = fetch_sha256_expected(sha_url, bind_ip) if (sha_url and self.backend.vpn_status.connected) else None
+            self._sha_verify_done.emit(parent_dlg, verify_btn, chosen, digest, expected, "")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_sha_verify_done(
+        self,
+        parent_dlg: QDialog,
+        verify_btn: QPushButton,
+        chosen: str,
+        digest: str,
+        expected: Optional[str],
+        err: str,
+    ) -> None:
+        try:
+            if verify_btn is not None:
+                verify_btn.setEnabled(True)
+                verify_btn.setText("Verify Downloaded .exe…")
+            if parent_dlg is None or not parent_dlg.isVisible():
+                return
+        except RuntimeError:
+            return
+        sha_url = str((self._update_info or {}).get("sha_url") or "")
+        if err:
+            QMessageBox.warning(parent_dlg, "Read Error", err)
+            return
+        msg = QMessageBox(parent_dlg)
+        msg.setWindowTitle("SHA-256 Verification")
+        if expected and digest.lower() == expected.lower():
+            msg.setIcon(QMessageBox.Information)
+            msg.setText(f"MATCH ✓ — {Path(chosen).name}")
+            msg.setInformativeText(f"Verified against SHA256SUMS.txt:\n{digest}")
+        elif expected:
+            msg.setIcon(QMessageBox.Critical)
+            msg.setText(f"MISMATCH ✕ — {Path(chosen).name}")
+            msg.setInformativeText(f"Local:    {digest}\nExpected: {expected}\n\nDo NOT run this file.")
+        else:
+            msg.setIcon(QMessageBox.Information)
+            msg.setText(f"File: {Path(chosen).name}")
+            msg.setInformativeText(
+                f"SHA-256:\n{digest}\n\nCompare against SHA256SUMS.txt on the GitHub Release page."
+            )
+        msg.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        copy_btn = msg.addButton("Copy Hash", QMessageBox.ActionRole)
+        open_sha_btn = msg.addButton("Open SHA256SUMS.txt", QMessageBox.ActionRole) if sha_url else None
+        msg.addButton(QMessageBox.Close)
+        msg.exec()
+        clicked = msg.clickedButton()
+        if clicked is copy_btn:
+            QApplication.clipboard().setText(digest)
+        elif open_sha_btn is not None and clicked is open_sha_btn:
+            webbrowser.open(sha_url)
 
     def _toggle_theme(self) -> None:
         next_theme = THEME_LIGHT if self.theme == THEME_DARK else THEME_DARK
         self._apply_theme(next_theme, persist=True)
 
-    def _apply_theme(self, theme: str, *, persist: bool = True) -> None:
+    def _apply_theme(self, theme: str, *, persist: bool = True, initial: bool = False) -> None:
         self.theme = _normalize_theme(theme)
         is_light = self.theme == THEME_LIGHT
         qapp = QApplication.instance()
         if qapp is not None:
             qapp.setStyleSheet(_theme_stylesheet(self.theme))
-        self.canvas.set_theme(self.theme)
+        if not initial:
+            self.canvas.set_theme(self.theme)
         self.theme_btn.setText("☾ Dark" if is_light else "☀ Light")
         self.vpn_banner_lbl.setStyleSheet(
             "color: #991b1b; font-weight: 600;" if is_light else "color: #fecaca; font-weight: 600;"
         )
         _apply_dark_titlebar(self, dark=not is_light)
         if persist:
-            self.backend.update_config({"theme": self.theme})
-        self._render_catalog()
-        self._render_downloads()
+            self.backend.update_config({"theme": self.theme}, recheck_vpn=False)
+        if not initial:
+            self._render_catalog()
+            self._render_downloads()
 
     def _bind_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+L"), self, activated=lambda: (self.search_input.setFocus(), self.search_input.selectAll()))
@@ -1951,6 +2917,17 @@ class MainWindow(QMainWindow):
         self._render_channels()
         self._render_vpn(self.backend.vpn_status.to_dict())
         self._render_irc(self.backend.engine.irc.status_dict())
+        saved_fmt = str(self.backend.get_config().get("default_format_filter", "ALL") or "ALL")
+        self.format_combo.blockSignals(True)
+        matched_idx = 0
+        for idx in range(self.format_combo.count()):
+            if str(self.format_combo.itemData(idx)) == saved_fmt:
+                matched_idx = idx
+                break
+        self.format_combo.setCurrentIndex(matched_idx)
+        self.format_filter = str(self.format_combo.itemData(matched_idx) or "ALL")
+        self.format_combo.blockSignals(False)
+        self.downloaded_keys = self.backend.store.get_downloaded_keys()
         self.searches = self.backend.store.list_searches(limit=30)
         self._render_history()
         for s in self.searches:
@@ -1958,12 +2935,19 @@ class MainWindow(QMainWindow):
                 self._load_search_entries(int(s["id"]))
                 break
         self.downloads = self.backend.store.list_downloads(limit=100)
+        self._prev_done_dl_count = sum(1 for d in self.downloads if d.get("status") == "done")
         self._render_downloads()
 
     def _tick_elapsed(self) -> None:
         if self._search_started_at is not None:
             elapsed = int(time.time() - self._search_started_at)
             self.status_lbl.setText(f"{self._search_stage_text}  ({elapsed}s)")
+
+    def _on_update_available(self, data: dict) -> None:
+        self._update_info = dict(data)
+        tag = data.get("tag_name", "")
+        self.update_btn.setText(f"↑ Update available: {tag}")
+        self.update_btn.setVisible(True)
 
     def _handle_event(self, event: str, data: dict) -> None:
         if event == "vpn_status":
@@ -1973,19 +2957,30 @@ class MainWindow(QMainWindow):
         elif event == "search_state":
             self._render_search_state(data)
         elif event == "search_complete":
+            self.downloaded_keys = self.backend.store.get_downloaded_keys()
             self.searches = self.backend.store.list_searches(limit=30)
             self._render_history()
             self._load_search_entries(int(data["search_id"]))
         elif event == "downloads_updated":
             self.downloads = data.get("downloads", [])
             self.cooldown_remaining = int(data.get("cooldown_remaining", 0))
+            active_ids = {int(d["id"]) for d in self.downloads if d.get("status") == "downloading"}
+            self.progress_map = {k: v for k, v in self.progress_map.items() if k in active_ids}
             self._render_downloads()
+        elif event == "cooldown_tick":
+            self.cooldown_remaining = int(data.get("cooldown_remaining", 0))
+            self.cooldown_lbl.setText(f"Next request in {self.cooldown_remaining}s…" if self.cooldown_remaining > 0 else "")
         elif event == "download_progress":
-            self.progress_map[int(data["id"])] = data
-            self._render_downloads()
+            did = int(data["id"])
+            self.progress_map[did] = data
+            self._update_download_progress_row(did, data)
+        elif event == "update_available":
+            self._on_update_available(data)
         elif event == "log":
             ts = datetime.fromtimestamp(data.get("ts", time.time())).strftime("%H:%M:%S")
-            self.log_view.appendPlainText(f"[{ts}] {data.get('message', '')}")
+            lvl = str(data.get("level") or "info").lower()
+            lvl_tag = f"[{lvl.upper()}] " if lvl in ("warn", "error") else ""
+            self.log_view.appendPlainText(f"[{ts}] {lvl_tag}{data.get('message', '')}")
 
     def _render_vpn(self, vpn: dict) -> None:
         mode = vpn.get("mode", "vpn")
@@ -2038,12 +3033,14 @@ class MainWindow(QMainWindow):
         if active:
             self.search_btn.setText("Searching…")
             self.search_btn.setEnabled(False)
+            self.channel_combo.setEnabled(False)
             self.cancel_search_btn.setVisible(True)
             if self._search_started_at is None:
                 self._search_started_at = st.get("started_at") or time.time()
         else:
             self._search_started_at = None
             self.cancel_search_btn.setVisible(False)
+            self.channel_combo.setEnabled(True)
             self.search_btn.setText("Search")
             self.search_btn.setEnabled(self.backend.vpn_status.connected)
 
@@ -2065,6 +3062,60 @@ class MainWindow(QMainWindow):
             self.notice_lbl.setText("")
         self.notice_lbl.style().unpolish(self.notice_lbl)
         self.notice_lbl.style().polish(self.notice_lbl)
+
+        alt_preset = self._find_alternate_channel_preset()
+        show_alt = (
+            not active
+            and alt_preset is not None
+            and bool(st.get("query"))
+            and (bool(err) or (stage == "done" and int(st.get("result_count", 0)) == 0))
+        )
+        if show_alt and alt_preset is not None:
+            self.try_other_chan_btn.setText(f"→ Try on {alt_preset.get('name') or alt_preset.get('channel')}")
+            self.try_other_chan_btn.setVisible(True)
+        else:
+            self.try_other_chan_btn.setVisible(False)
+
+    def _find_alternate_channel_preset(self) -> Optional[dict]:
+        cfg = self.backend.get_config()
+        cur_srv = str(cfg.get("server", "")).lower()
+        cur_chan = str(cfg.get("channel", "")).lower()
+        for p in cfg.get("saved_channels") or []:
+            if not isinstance(p, dict):
+                continue
+            if str(p.get("server", "")).lower() != cur_srv or str(p.get("channel", "")).lower() != cur_chan:
+                return p
+        return None
+
+    def _on_try_other_channel(self) -> None:
+        alt = self._find_alternate_channel_preset()
+        if not alt:
+            return
+        alt_srv = str(alt.get("server", "")).lower()
+        alt_chan = str(alt.get("channel", "")).lower()
+        for i in range(self.channel_combo.count()):
+            data = self.channel_combo.itemData(i)
+            if isinstance(data, dict) and str(data.get("server", "")).lower() == alt_srv and str(data.get("channel", "")).lower() == alt_chan:
+                self.channel_combo.blockSignals(True)
+                self.channel_combo.setCurrentIndex(i)
+                self.channel_combo.blockSignals(False)
+                self.backend.update_config(
+                    {
+                        "server": data.get("server"),
+                        "port": int(data.get("port", 6697)),
+                        "channel": data.get("channel"),
+                        "search_prefix": data.get("search_prefix", "@search"),
+                        "use_tls": bool(data.get("use_tls", True)),
+                        "verify_tls_cert": bool(data.get("verify_tls_cert", False)),
+                    },
+                    recheck_vpn=False,
+                )
+                break
+        if not self.search_input.text().strip():
+            last_q = str(self.backend.engine.search_state.get("query") or "").strip()
+            if last_q:
+                self.search_input.setText(last_q)
+        self._on_search()
 
     def _render_channels(self) -> None:
         cfg = self.backend.get_config()
@@ -2092,13 +3143,16 @@ class MainWindow(QMainWindow):
             str(cfg.get("server", "")).lower(),
             int(cfg.get("port", 6697)),
             bool(cfg.get("use_tls", True)),
+            bool(cfg.get("verify_tls_cert", False)),
         )
         new_port = int(preset.get("port", 6697))
         new_tls = bool(preset.get("use_tls", True))
+        new_verify = bool(preset.get("verify_tls_cert", False))
         new_target = (
             str(preset.get("server", "")).lower(),
             new_port,
             new_tls,
+            new_verify,
         )
         self.backend.update_config(
             {
@@ -2107,20 +3161,56 @@ class MainWindow(QMainWindow):
                 "channel": preset.get("channel"),
                 "search_prefix": preset.get("search_prefix", "@search"),
                 "use_tls": new_tls,
-                "verify_tls_cert": bool(preset.get("verify_tls_cert", False)),
-            }
+                "verify_tls_cert": new_verify,
+            },
+            recheck_vpn=False,
         )
         if prev_target != new_target:
             self.backend.disconnect_irc()
 
     def _open_channels_dialog(self) -> None:
         def _after(saved_preset: Optional[dict]) -> None:
+            cfg = self.backend.get_config()
+            presets = cfg.get("saved_channels") or []
+            target_preset = saved_preset
+            if target_preset is None and presets:
+                cur_srv = str(cfg.get("server", "")).lower()
+                cur_chan = str(cfg.get("channel", "")).lower()
+                still_exists = any(
+                    isinstance(p, dict)
+                    and str(p.get("server", "")).lower() == cur_srv
+                    and str(p.get("channel", "")).lower() == cur_chan
+                    for p in presets
+                )
+                if not still_exists and isinstance(presets[0], dict):
+                    target_preset = presets[0]
+            if target_preset:
+                prev_target = (
+                    str(cfg.get("server", "")).lower(),
+                    int(cfg.get("port", 6697)),
+                    bool(cfg.get("use_tls", True)),
+                    bool(cfg.get("verify_tls_cert", False)),
+                )
+                new_target = (
+                    str(target_preset.get("server", "")).lower(),
+                    int(target_preset.get("port", 6697)),
+                    bool(target_preset.get("use_tls", True)),
+                    bool(target_preset.get("verify_tls_cert", False)),
+                )
+                self.backend.update_config(
+                    {
+                        "server": target_preset.get("server"),
+                        "port": int(target_preset.get("port", 6697)),
+                        "channel": target_preset.get("channel"),
+                        "search_prefix": target_preset.get("search_prefix", "@search"),
+                        "use_tls": bool(target_preset.get("use_tls", True)),
+                        "verify_tls_cert": bool(target_preset.get("verify_tls_cert", False)),
+                    },
+                    recheck_vpn=False,
+                )
+                if prev_target != new_target:
+                    self.backend.disconnect_irc()
             self._render_channels()
-            if saved_preset:
-                for i in range(self.channel_combo.count()):
-                    if self.channel_combo.itemText(i) == saved_preset.get("name"):
-                        self.channel_combo.setCurrentIndex(i)
-                        break
 
         ChannelsDialog(self, self.backend, _after).exec()
 
@@ -2129,7 +3219,9 @@ class MainWindow(QMainWindow):
         self.history_combo.clear()
         selected_idx = -1
         for idx, s in enumerate(self.searches):
-            self.history_combo.addItem(f"{s['query']}  ({s['result_count']})", int(s["id"]))
+            chan = str(s.get("channel") or "").strip()
+            meta = f"{s['result_count']} · {chan}" if chan else str(s["result_count"])
+            self.history_combo.addItem(f"{s['query']}  ({meta})", int(s["id"]))
             if self.active_search_id is not None and int(s["id"]) == self.active_search_id:
                 selected_idx = idx
         if selected_idx >= 0:
@@ -2142,28 +3234,46 @@ class MainWindow(QMainWindow):
             self._load_search_entries(int(sid))
 
     def _delete_current_search(self) -> None:
-        if self.active_search_id is None:
+        sid = self.active_search_id
+        if sid is None:
+            data = self.history_combo.currentData()
+            sid = int(data) if data is not None else None
+        if sid is None:
             return
-        self.backend.store.delete_search(self.active_search_id)
+        self.backend.store.delete_search(sid)
+        self.downloaded_keys = self.backend.store.get_downloaded_keys()
         self.searches = self.backend.store.list_searches(limit=30)
         self.active_search_id = None
         self.raw_entries = []
         self.deduped_entries = []
         self.entries_by_trigger.clear()
+        self.deduped_by_trigger.clear()
+        self.visible_by_trigger.clear()
         self.selected_triggers.clear()
-        for s in self.searches:
-            if s["status"] == "done":
-                self._load_search_entries(int(s["id"]))
-                return
+        if self.searches:
+            for s in self.searches:
+                if s["status"] == "done":
+                    self._load_search_entries(int(s["id"]))
+                    return
+            self._load_search_entries(int(self.searches[0]["id"]))
+            return
         self._render_history()
+        self._render_catalog()
+
+    def _rededupe_and_render(self) -> None:
+        dep_bots = set(self.backend.get_config().get("deprioritized_bots") or [])
+        self.deduped_entries = deduplicate_entries(self.raw_entries, deprioritized_bots=dep_bots)
+        self.deduped_by_trigger = {e["raw_trigger"]: e for e in self.deduped_entries}
         self._render_catalog()
 
     def _load_search_entries(self, search_id: int) -> None:
         self.active_search_id = search_id
         loaded = self.backend.store.get_search_entries(search_id)
         self.raw_entries = [reparse_entry(e) for e in loaded]
-        self.deduped_entries = deduplicate_entries(self.raw_entries)
+        dep_bots = set(self.backend.get_config().get("deprioritized_bots") or [])
+        self.deduped_entries = deduplicate_entries(self.raw_entries, deprioritized_bots=dep_bots)
         self.entries_by_trigger = {e["raw_trigger"]: e for e in self.raw_entries}
+        self.deduped_by_trigger = {e["raw_trigger"]: e for e in self.deduped_entries}
         self.selected_triggers.clear()
 
         cur_bot = self.bot_combo.currentText()
@@ -2180,9 +3290,16 @@ class MainWindow(QMainWindow):
         self._render_history()
         self._render_catalog()
 
+    def _on_bot_or_dedupe_changed(self, _val=None) -> None:
+        visible = self._get_visible_entries()
+        vis_trigs = {e["raw_trigger"] for e in visible}
+        self.selected_triggers &= vis_trigs
+        self._render_catalog(rows=visible)
+
     def _on_format_combo_changed(self, index: int) -> None:
         key = self.format_combo.itemData(index)
         self.format_filter = str(key or "ALL")
+        self.backend.update_config({"default_format_filter": self.format_filter}, recheck_vpn=False)
         self._render_catalog()
 
     def _get_visible_entries(self) -> List[dict]:
@@ -2213,6 +3330,18 @@ class MainWindow(QMainWindow):
                 row_bots = {str(e.get("bot", ""))} | {str(a.get("bot", "")) for a in alts}
                 if bot_filter not in row_bots:
                     continue
+                if self.dedupe_cb.isChecked() and str(e.get("bot", "")) != bot_filter:
+                    all_copies = [e] + list(alts)
+                    match_idx = next(
+                        (i for i, c in enumerate(all_copies) if str(c.get("bot", "")) == bot_filter),
+                        None,
+                    )
+                    if match_idx is not None:
+                        promoted = dict(all_copies[match_idx])
+                        rest = [c for i, c in enumerate(all_copies) if i != match_idx]
+                        promoted["alt_entries"] = rest
+                        promoted["bot_count"] = len(all_copies)
+                        e = promoted
             if tokens:
                 hay = f"{e.get('title','')} {e.get('author','')} {e.get('filename','')} {e.get('bot','')} {fmt}".lower()
                 if not all(tok in hay for tok in tokens):
@@ -2257,22 +3386,24 @@ class MainWindow(QMainWindow):
         self._update_sort_headings()
         self._render_catalog()
 
-    def _render_catalog(self) -> None:
-        rows = self._get_visible_entries()
+    def _render_catalog(self, rows: Optional[List[dict]] = None) -> None:
+        rows = self._get_visible_entries() if rows is None else rows
         self.visible_entries = rows
+        self.visible_by_trigger = {e["raw_trigger"]: e for e in rows}
         self.count_badge.setText(f"{len(rows)} book{'' if len(rows) == 1 else 's'}")
+        show_dl_badge = bool(self.backend.get_config().get("track_download_history", True))
 
-        is_miku = self.theme == THEME_LIGHT
-        c_title = QColor("#0f2429" if is_miku else "#f3f0f2")
-        c_muted = QColor("#365c63" if is_miku else "#ccb0ba")
-        c_chk_on = QColor("#0d9488" if is_miku else "#f43f5e")
-        c_chk_off = QColor("#77989b" if is_miku else "#876974")
-        c_epub = QColor("#0f766e" if is_miku else "#6ee7b7")
-        c_epub_alt = QColor("#0d9488" if is_miku else "#86efac")
-        c_pdf = QColor("#b45309" if is_miku else "#fbbf24")
-        c_audio = QColor("#6d28d9" if is_miku else "#c4b5fd")
-        c_other = QColor("#365c63" if is_miku else "#ccb0ba")
-        c_size = QColor("#406970" if is_miku else "#b89aa5")
+        is_light = self.theme == THEME_LIGHT
+        c_title = QColor("#0f2429" if is_light else "#f3f0f2")
+        c_muted = QColor("#365c63" if is_light else "#ccb0ba")
+        c_chk_on = QColor("#0d9488" if is_light else "#f43f5e")
+        c_chk_off = QColor("#77989b" if is_light else "#876974")
+        c_epub = QColor("#0f766e" if is_light else "#6ee7b7")
+        c_epub_alt = QColor("#0d9488" if is_light else "#86efac")
+        c_pdf = QColor("#b45309" if is_light else "#fbbf24")
+        c_audio = QColor("#6d28d9" if is_light else "#c4b5fd")
+        c_other = QColor("#365c63" if is_light else "#ccb0ba")
+        c_size = QColor("#406970" if is_light else "#b89aa5")
 
         self.catalog_table.setUpdatesEnabled(False)
         self.catalog_table.setRowCount(len(rows))
@@ -2286,7 +3417,11 @@ class MainWindow(QMainWindow):
             chk.setForeground(c_chk_on if checked else c_chk_off)
             self.catalog_table.setItem(r, 0, chk)
 
-            t_item = QTableWidgetItem(str(e.get("title", "")))
+            raw_title = str(e.get("title", ""))
+            is_downloaded = show_dl_badge and (e.get("dedupe_key") in self.downloaded_keys)
+            t_item = QTableWidgetItem(f"✓ {raw_title}" if is_downloaded else raw_title)
+            if is_downloaded:
+                t_item.setToolTip("Previously downloaded")
             t_item.setForeground(c_title)
             self.catalog_table.setItem(r, 1, t_item)
 
@@ -2332,10 +3467,10 @@ class MainWindow(QMainWindow):
             checked = True
         chk = self.catalog_table.item(row, 0)
         if chk is not None:
-            is_miku = self.theme == THEME_LIGHT
+            is_light = self.theme == THEME_LIGHT
             chk.setText("☑" if checked else "☐")
-            on_col = "#0d9488" if is_miku else "#f43f5e"
-            off_col = "#77989b" if is_miku else "#876974"
+            on_col = "#0d9488" if is_light else "#f43f5e"
+            off_col = "#77989b" if is_light else "#876974"
             chk.setForeground(QColor(on_col if checked else off_col))
         self._update_download_btn()
 
@@ -2362,6 +3497,14 @@ class MainWindow(QMainWindow):
         act_alts = menu.addAction(f"Show Alternate Copies ({len(alts) + 1})…") if alts else None
         menu.addSeparator()
         act_copy = menu.addAction("Copy Raw Trigger")
+        bot_name = str(e.get("bot", "")).strip()
+        dep_list = [str(b) for b in (self.backend.get_config().get("deprioritized_bots") or [])]
+        is_dep = any(b.lower() == bot_name.lower() for b in dep_list)
+        act_dep = (
+            menu.addAction(f"Restore Bot '{bot_name}'" if is_dep else f"Deprioritize Bot '{bot_name}'")
+            if bot_name
+            else None
+        )
 
         chosen = menu.exec(self.catalog_table.viewport().mapToGlobal(pos))
         if chosen is act_dl:
@@ -2372,6 +3515,13 @@ class MainWindow(QMainWindow):
             AltBotsDialog(self, e, self._enqueue_single).exec()
         elif chosen is act_copy:
             QApplication.clipboard().setText(str(e.get("raw_trigger", "")))
+        elif act_dep is not None and chosen is act_dep:
+            if is_dep:
+                new_dep = [b for b in dep_list if b.lower() != bot_name.lower()]
+            else:
+                new_dep = dep_list + [bot_name]
+            self.backend.update_config({"deprioritized_bots": new_dep}, recheck_vpn=False)
+            self._rededupe_and_render()
 
     def _select_all_visible(self) -> None:
         for e in self.visible_entries:
@@ -2416,6 +3566,7 @@ class MainWindow(QMainWindow):
                     "format": e["format"],
                     "filename": e["filename"],
                     "size_bytes": e.get("size_bytes", 0),
+                    "alt_entries": list(e.get("alt_entries") or []),
                 }
             ]
         )
@@ -2427,7 +3578,11 @@ class MainWindow(QMainWindow):
             return
         items = []
         for trig in list(self.selected_triggers):
-            e = self.entries_by_trigger.get(trig)
+            e = (
+                self.visible_by_trigger.get(trig)
+                or (self.deduped_by_trigger.get(trig) if self.dedupe_cb.isChecked() else None)
+                or self.entries_by_trigger.get(trig)
+            )
             if e:
                 items.append(
                     {
@@ -2440,6 +3595,7 @@ class MainWindow(QMainWindow):
                         "format": e["format"],
                         "filename": e["filename"],
                         "size_bytes": e.get("size_bytes", 0),
+                        "alt_entries": list(e.get("alt_entries") or []),
                     }
                 )
         if not items:
@@ -2448,44 +3604,69 @@ class MainWindow(QMainWindow):
         self.selected_triggers.clear()
         self._render_catalog()
 
+    def _update_download_progress_row(self, download_id: int, data: dict) -> None:
+        cur = int(data.get("progress_bytes", 0) or 0)
+        tot = int(data.get("total_bytes", 0) or 0)
+        pct = min(100, int((cur / tot) * 100)) if tot > 0 else 0
+        speed = f" · {_fmt_bytes(data['speed_bps'])}/s" if data.get("speed_bps") else ""
+        prog_txt = f"{pct}% · {_fmt_bytes(cur)}/{_fmt_bytes(tot)}{speed}" if tot else "—"
+        self.active_bar.setValue(pct)
+        for r, d in enumerate(self.downloads):
+            if int(d["id"]) == download_id and r < self.dl_table.rowCount():
+                pr_item = self.dl_table.item(r, 3)
+                if pr_item is not None:
+                    pr_item.setText(prog_txt)
+                break
+
     def _render_downloads(self) -> None:
         active_count = sum(1 for d in self.downloads if d.get("status") in ("queued", "requesting", "waiting_bot", "downloading"))
+        done_count = sum(1 for d in self.downloads if d.get("status") == "done")
+        if done_count != self._prev_done_dl_count or (self._prev_active_dl_count > 0 and active_count == 0):
+            self.downloaded_keys = self.backend.store.get_downloaded_keys()
+            self._render_catalog()
+        if self._prev_active_dl_count > 0 and active_count == 0:
+            if bool(self.backend.get_config().get("notify_queue_complete", True)) and not self.isActiveWindow():
+                QApplication.alert(self, 0)
+        self._prev_done_dl_count = done_count
+        self._prev_active_dl_count = active_count
         self.tabs.setTabText(0, f"Download Queue ({active_count})" if active_count else "Download Queue")
         self.cooldown_lbl.setText(f"Next request in {self.cooldown_remaining}s…" if self.cooldown_remaining > 0 else "")
 
+        self.dl_table.setUpdatesEnabled(False)
         self.dl_table.setRowCount(len(self.downloads))
         active_pct = 0
+        is_light = self.theme == THEME_LIGHT
         for r, d in enumerate(self.downloads):
             self.dl_table.setRowHeight(r, 32)
             did = int(d["id"])
-            p = self.progress_map.get(did, {})
+            status = str(d.get("status", ""))
+            p = self.progress_map.get(did, {}) if status == "downloading" else {}
             cur = int(p.get("progress_bytes", d.get("progress_bytes", 0)) or 0)
             tot = int(p.get("total_bytes", d.get("total_bytes", 0)) or 0)
-            status = str(d.get("status", ""))
             pct = 100 if status == "done" else (min(100, int((cur / tot) * 100)) if tot > 0 else 0)
             if status == "downloading":
                 active_pct = pct
             speed = f" · {_fmt_bytes(p['speed_bps'])}/s" if status == "downloading" and p.get("speed_bps") else ""
-            prog_txt = f"{pct}% ({_fmt_bytes(cur)} / {_fmt_bytes(tot)}){speed}" if tot else ("100%" if status == "done" else "—")
+            prog_txt = f"{pct}% · {_fmt_bytes(cur)}/{_fmt_bytes(tot)}{speed}" if tot else ("100%" if status == "done" else "—")
             detail = d.get("error") or d.get("output_path") or d.get("notice") or ""
 
             self.dl_table.setItem(r, 0, QTableWidgetItem(str(d.get("title", ""))))
             self.dl_table.setItem(r, 1, QTableWidgetItem(str(d.get("bot", ""))))
             st_item = QTableWidgetItem(status.replace("_", " ").title())
             st_item.setTextAlignment(Qt.AlignCenter)
-            is_miku = self.theme == THEME_LIGHT
             if status == "done":
-                st_item.setForeground(QColor("#15803d" if is_miku else "#6ee7b7"))
+                st_item.setForeground(QColor("#15803d" if is_light else "#6ee7b7"))
             elif status == "failed":
-                st_item.setForeground(QColor("#b91c1c" if is_miku else "#fda4af"))
+                st_item.setForeground(QColor("#b91c1c" if is_light else "#fda4af"))
             elif status in ("downloading", "waiting_bot", "requesting"):
-                st_item.setForeground(QColor("#0d9488" if is_miku else "#f43f5e"))
+                st_item.setForeground(QColor("#0d9488" if is_light else "#f43f5e"))
             self.dl_table.setItem(r, 2, st_item)
 
             pr_item = QTableWidgetItem(prog_txt)
             pr_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             self.dl_table.setItem(r, 3, pr_item)
             self.dl_table.setItem(r, 4, QTableWidgetItem(str(detail)))
+        self.dl_table.setUpdatesEnabled(True)
         self.active_bar.setValue(active_pct)
 
     def _cancel_selected_download(self) -> None:
@@ -2502,27 +3683,93 @@ class MainWindow(QMainWindow):
                 if not vpn["connected"]:
                     QMessageBox.warning(self, "Network Interface Locked", vpn["error"])
                     return
-                self.backend.enqueue_downloads([d])
+                retry_item = dict(d)
+                retry_item["size_bytes"] = int(d.get("total_bytes") or 0)
+                if not retry_item.get("alt_entries_json"):
+                    match = self.deduped_by_trigger.get(str(d.get("raw_trigger", "")))
+                    if match and match.get("alt_entries"):
+                        retry_item["alt_entries"] = list(match["alt_entries"])
+                self.backend.enqueue_downloads([retry_item])
+
+    def _on_download_context_menu(self, pos) -> None:
+        row = self.dl_table.rowAt(pos.y())
+        if row < 0 or row >= len(self.downloads):
+            return
+        self.dl_table.selectRow(row)
+        d = self.downloads[row]
+        status = str(d.get("status", ""))
+        out_raw = d.get("output_path")
+        out_path = Path(str(out_raw)) if out_raw else None
+        file_exists = bool(out_path and out_path.exists())
+        parent_exists = bool(out_path and out_path.parent.exists())
+
+        menu = QMenu(self)
+        act_open_file = menu.addAction("Open File")
+        act_open_file.setEnabled(status == "done" and file_exists)
+        act_open_dir = menu.addAction("Open Containing Folder")
+        act_open_dir.setEnabled(parent_exists)
+        menu.addSeparator()
+        act_retry = menu.addAction("Retry")
+        act_retry.setEnabled(status in ("failed", "cancelled"))
+        act_cancel = menu.addAction("Cancel")
+        act_cancel.setEnabled(status in ("queued", "requesting", "waiting_bot", "downloading"))
+
+        chosen = menu.exec(self.dl_table.viewport().mapToGlobal(pos))
+        if chosen is act_open_file and out_path is not None:
+            _safe_open_path(self, out_path, ensure_dir=False)
+        elif chosen is act_open_dir and out_path is not None:
+            _safe_open_path(self, out_path.parent, ensure_dir=False)
+        elif chosen is act_retry:
+            self._retry_selected_download()
+        elif chosen is act_cancel:
+            self.backend.cancel_download(int(d["id"]))
 
     def _on_download_double_click(self, row: int, _col: int) -> None:
         if 0 <= row < len(self.downloads):
             out = self.downloads[row].get("output_path")
-            if out and Path(str(out)).exists() and sys.platform == "win32":
-                os.startfile(str(Path(str(out)).parent))  # type: ignore[attr-defined]
+            if out and Path(str(out)).parent.exists():
+                _safe_open_path(self, Path(str(out)).parent, ensure_dir=False)
 
     def _open_folder(self) -> None:
-        target = Path(str(self.backend.get_config().get("download_dir", str(Path.home() / "Downloads" / "Books"))))
-        target.mkdir(parents=True, exist_ok=True)
-        if sys.platform == "win32":
-            os.startfile(str(target))  # type: ignore[attr-defined]
+        raw_dir = str(self.backend.get_config().get("download_dir") or "").strip() or str(Path.home() / "Downloads" / "Books")
+        _safe_open_path(self, Path(raw_dir), ensure_dir=True)
 
     def _open_settings(self) -> None:
-        SettingsDialog(self, self.backend).exec()
+        if SettingsDialog(self, self.backend).exec() == QDialog.Accepted:
+            self._render_channels()
+            self._render_catalog()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._elapsed_timer.stop()
+        if not self._smoke_test and not self.isMaximized() and not self.isMinimized():
+            self.backend.update_config(
+                {"window_width": self.width(), "window_height": self.height()},
+                recheck_vpn=False,
+            )
         self.backend.shutdown()
         super().closeEvent(event)
+
+
+def _acquire_single_instance_mutex() -> Tuple[bool, Any]:
+    """Acquire a Windows named mutex to prevent concurrent duplicate instances."""
+    if sys.platform != "win32":
+        return True, None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+        handle = kernel32.CreateMutexW(None, False, "Local\\IRCBookFetcher_SingleInstance_v1")
+        if not handle:
+            return True, None
+        already_exists = ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+        if already_exists:
+            kernel32.CloseHandle(handle)
+            return False, None
+        return True, (kernel32, handle)
+    except Exception:
+        return True, None
 
 
 def main() -> int:
@@ -2534,19 +3781,37 @@ def main() -> int:
     app.setApplicationName("IRC Book Fetcher")
     app.setApplicationVersion(APP_VERSION)
     app.setStyle("Fusion")
-    app.setStyleSheet(DARK_QSS)
 
-    win = MainWindow()
-    if args.smoke_test:
-        vpn = win.backend.vpn_status
-        nick = win.backend.engine.irc.identity.nick
-        if sys.stdout is not None:
-            print(f"SMOKE OK | version={APP_VERSION} vpn={vpn.connected} adapter={vpn.adapter_name} ip={vpn.ipv4} nick={nick}")
-        win.close()
-        return 0
+    mutex_info = None
+    if not args.smoke_test:
+        acquired, mutex_info = _acquire_single_instance_mutex()
+        if not acquired:
+            QMessageBox.information(
+                None,
+                "IRC Book Fetcher Already Running",
+                "Another instance of IRC Book Fetcher is already open.",
+            )
+            return 0
 
-    win.show()
-    return app.exec()
+    try:
+        win = MainWindow(allow_update_check=not args.smoke_test, smoke_test=args.smoke_test)
+        if args.smoke_test:
+            vpn = win.backend.vpn_status
+            nick = win.backend.engine.irc.identity.nick
+            if sys.stdout is not None:
+                print(f"SMOKE OK | version={APP_VERSION} vpn={vpn.connected} adapter={vpn.adapter_name} ip={vpn.ipv4} nick={nick}")
+            win.close()
+            return 0
+
+        win.show()
+        return app.exec()
+    finally:
+        if mutex_info is not None and sys.platform == "win32":
+            try:
+                kernel32, handle = mutex_info
+                kernel32.CloseHandle(handle)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
