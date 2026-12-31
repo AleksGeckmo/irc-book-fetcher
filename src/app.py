@@ -59,6 +59,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from etiquette import dpapi_protect, sanitize_irc_text
 from irc_dcc import BookFetcherEngine, _sanitize_custom_nick, _sanitize_channel
 from parser import deduplicate_entries, reparse_entry
 from storage import CatalogStore
@@ -70,7 +71,7 @@ from vpn_gate import (
     resolve_network_interface,
 )
 
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.1.0"
 GITHUB_REPO_PREFIX = "https://github.com/AleksGeckmo/irc-book-fetcher/"
 GITHUB_RELEASES_URL = "https://github.com/AleksGeckmo/irc-book-fetcher/releases/latest"
 
@@ -395,6 +396,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "notify_queue_complete": True,
     "deprioritized_bots": [],
     "check_for_updates": True,
+    "show_topic_banner": True,
+    "show_notices_badge": True,
+    "honest_ctcp_version": False,
+    "nickserv_enabled": False,
+    "nickserv_service": "NickServ",
+    "nickserv_password_dpapi": "",
     "default_format_filter": "ALL",
     "window_width": 0,
     "window_height": 0,
@@ -423,6 +430,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 
 STAGE_LABELS = {
     "idle": "Ready — search by author, title, or series.",
+    "backoff": "Waiting for polite channel/bot rate-limit cooldown…",
     "vpn_check": "Step 1/5 · Checking network interface…",
     "connecting": "Step 2/5 · Connecting to IRC & joining channel…",
     "searching": "Step 3/5 · Waiting for search bot DCC list…",
@@ -453,6 +461,34 @@ QFrame#vpnBanner {
     background-color: rgba(66, 16, 28, 220);
     border: 1px solid #f43f5e;
     border-radius: 8px;
+}
+QFrame#alertBanner {
+    background-color: rgba(54, 38, 12, 225);
+    border: 1px solid rgba(251, 191, 36, 0.8);
+    border-radius: 8px;
+}
+QFrame#alertBannerErr {
+    background-color: rgba(66, 16, 28, 225);
+    border: 1px solid #f43f5e;
+    border-radius: 8px;
+}
+QFrame#topicBanner {
+    background-color: rgba(20, 16, 20, 195);
+    border: 1px solid #442b36;
+    border-radius: 8px;
+}
+QPushButton#noticesPill {
+    background-color: rgba(54, 38, 12, 215);
+    border: 1px solid rgba(251, 191, 36, 0.78);
+    border-radius: 11px;
+    padding: 3px 10px;
+    font-size: 8.5pt;
+    font-weight: 700;
+    color: #fde68a;
+}
+QPushButton#noticesPill:hover {
+    background-color: rgba(74, 52, 16, 235);
+    border: 1px solid #fbbf24;
 }
 QLabel#statusPill {
     background-color: rgba(20, 18, 22, 195);
@@ -886,6 +922,34 @@ QFrame#vpnBanner {
     background-color: rgba(254, 226, 226, 230);
     border: 1px solid #dc2626;
     border-radius: 8px;
+}
+QFrame#alertBanner {
+    background-color: rgba(254, 243, 199, 232);
+    border: 1px solid #d97706;
+    border-radius: 8px;
+}
+QFrame#alertBannerErr {
+    background-color: rgba(254, 226, 226, 232);
+    border: 1px solid #dc2626;
+    border-radius: 8px;
+}
+QFrame#topicBanner {
+    background-color: rgba(235, 248, 248, 218);
+    border: 1px solid #9fd0ce;
+    border-radius: 8px;
+}
+QPushButton#noticesPill {
+    background-color: rgba(254, 243, 199, 225);
+    border: 1px solid #d97706;
+    border-radius: 11px;
+    padding: 3px 10px;
+    font-size: 8.5pt;
+    font-weight: 700;
+    color: #92400e;
+}
+QPushButton#noticesPill:hover {
+    background-color: rgba(253, 230, 138, 240);
+    border: 1px solid #b45309;
 }
 QLabel#statusPill {
     background-color: rgba(255, 255, 255, 200);
@@ -1646,6 +1710,9 @@ class AppBackend:
     def disconnect_irc(self) -> None:
         asyncio.run_coroutine_threadsafe(self.engine.irc.disconnect(), self.loop)
 
+    def clear_channel_block(self, channel: Optional[str] = None) -> None:
+        self.loop.call_soon_threadsafe(self.engine.clear_channel_block, channel)
+
     def shutdown(self) -> None:
         self._stop_event.set()
         try:
@@ -1747,6 +1814,7 @@ class SettingsDialog(QDialog):
         self.join_settle = _NoWheelSpinBox()
         self.join_settle.setRange(0, 30)
         self.join_settle.setSuffix(" s")
+        self.join_settle.setToolTip("Polite pause after JOIN so channel topics and rules arrive before @search (recommended: 3–6s; 0 disables).")
         self.join_settle.setValue(int(cfg.get("join_settle_seconds", 6)))
         self.search_timeout = _NoWheelSpinBox()
         self.search_timeout.setRange(10, 300)
@@ -1806,6 +1874,43 @@ class SettingsDialog(QDialog):
         self.org_by_author.setChecked(bool(cfg.get("organize_by_author", False)))
         self.notify_complete = QCheckBox("Flash taskbar when download queue finishes")
         self.notify_complete.setChecked(bool(cfg.get("notify_queue_complete", True)))
+        self.show_topic_banner = QCheckBox("Show Channel Topic banner when connected")
+        self.show_topic_banner.setChecked(bool(cfg.get("show_topic_banner", True)))
+        self.show_notices_badge = QCheckBox("Show unread badge for op, service, and channel notices")
+        self.show_notices_badge.setChecked(bool(cfg.get("show_notices_badge", True)))
+        self.honest_ctcp = QCheckBox("Identify as 'IRC Book Fetcher' on CTCP VERSION (honest client string)")
+        self.honest_ctcp.setChecked(bool(cfg.get("honest_ctcp_version", False)))
+
+        # Optional NickServ Identify (for +R / 477 registered-nick channels)
+        self._has_saved_ns_pw = bool(str(cfg.get("nickserv_password_dpapi") or "").strip())
+        self._clear_ns_pw = False
+        self.nickserv_enabled = QCheckBox("Identify to NickServ on connect (optional, for +R / 477 channels)")
+        self.nickserv_enabled.setChecked(bool(cfg.get("nickserv_enabled", False)))
+        ns_row = QHBoxLayout()
+        self.nickserv_service = QLineEdit(str(cfg.get("nickserv_service") or "NickServ"))
+        self.nickserv_service.setPlaceholderText("NickServ")
+        self.nickserv_service.setMaximumWidth(140)
+        self.nickserv_password = QLineEdit()
+        self.nickserv_password.setEchoMode(QLineEdit.Password)
+        self.nickserv_password.setPlaceholderText(
+            "Saved (Windows DPAPI encrypted) — leave blank to keep"
+            if self._has_saved_ns_pw
+            else "NickServ password (encrypted locally via Windows DPAPI)"
+        )
+        self._clear_ns_pw_btn = QPushButton("Clear Password")
+        self._clear_ns_pw_btn.setEnabled(self._has_saved_ns_pw)
+        self._clear_ns_pw_btn.clicked.connect(self._on_clear_nickserv_password)
+        ns_row.addWidget(self.nickserv_service)
+        ns_row.addWidget(self.nickserv_password, 1)
+        ns_row.addWidget(self._clear_ns_pw_btn)
+        self._ns_hint = QLabel(
+            "Requires Randomize Identity off + a registered Custom Nick. Password is encrypted locally with Windows DPAPI and never logged."
+        )
+        self._ns_hint.setObjectName("muted")
+        self._ns_hint.setWordWrap(True)
+        self.randomize_id.toggled.connect(self._sync_nickserv_controls)
+        self.nickserv_enabled.toggled.connect(self._sync_nickserv_controls)
+        self._sync_nickserv_controls()
 
         track_row = QHBoxLayout()
         self.track_history = QCheckBox("Mark downloaded books (✓; local log, no disk scan)")
@@ -1878,6 +1983,12 @@ class SettingsDialog(QDialog):
         body_lay.addWidget(self.clean_filenames)
         body_lay.addWidget(self.org_by_author)
         body_lay.addWidget(self.notify_complete)
+        body_lay.addWidget(self.show_topic_banner)
+        body_lay.addWidget(self.show_notices_badge)
+        body_lay.addWidget(self.honest_ctcp)
+        body_lay.addWidget(self.nickserv_enabled)
+        body_lay.addLayout(ns_row)
+        body_lay.addWidget(self._ns_hint)
         body_lay.addLayout(track_row)
         body_lay.addLayout(search_row)
         body_lay.addLayout(dep_row)
@@ -2026,6 +2137,21 @@ class SettingsDialog(QDialog):
         if isinstance(parent, MainWindow):
             parent._rededupe_and_render()
 
+    def _sync_nickserv_controls(self) -> None:
+        can_ns = not self.randomize_id.isChecked()
+        self.nickserv_enabled.setEnabled(can_ns)
+        fields_on = can_ns and self.nickserv_enabled.isChecked()
+        self.nickserv_service.setEnabled(fields_on)
+        self.nickserv_password.setEnabled(fields_on)
+        self._clear_ns_pw_btn.setEnabled(can_ns and self._has_saved_ns_pw and not self._clear_ns_pw)
+
+    def _on_clear_nickserv_password(self) -> None:
+        self._clear_ns_pw = True
+        self._has_saved_ns_pw = False
+        self.nickserv_password.clear()
+        self.nickserv_password.setPlaceholderText("Saved password will be cleared on Save")
+        self._clear_ns_pw_btn.setEnabled(False)
+
     def _browse(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Choose Library Folder", self.download_dir.text())
         if chosen:
@@ -2060,6 +2186,30 @@ class SettingsDialog(QDialog):
         new_tls = self.use_tls.isChecked()
         new_rand = self.randomize_id.isChecked()
         new_nick = _sanitize_custom_nick(self.custom_nick.text().strip())
+        new_ns_enabled = (not new_rand) and self.nickserv_enabled.isChecked()
+        new_ns_service = re.sub(r"[\s\r\n\x00]+", "", self.nickserv_service.text().strip()) or "NickServ"
+        typed_ns_pw = self.nickserv_password.text()
+        if new_ns_enabled and not new_nick:
+            QMessageBox.warning(
+                self,
+                "Custom Nick Required",
+                "NickServ Identify requires a Custom Nick (with Randomize Identity turned off).",
+            )
+            return
+        if new_ns_enabled and typed_ns_pw:
+            try:
+                new_ns_token = dpapi_protect(typed_ns_pw)
+            except Exception as exc:
+                QMessageBox.warning(
+                    self,
+                    "Credential Encryption Error",
+                    f"Could not encrypt NickServ password with Windows DPAPI:\n{exc}",
+                )
+                return
+        elif self._clear_ns_pw:
+            new_ns_token = ""
+        else:
+            new_ns_token = str(prev.get("nickserv_password_dpapi") or "")
         target_changed = (
             str(prev.get("server", "")).strip().lower() != server.lower()
             or int(prev.get("port", 6697)) != new_port
@@ -2067,6 +2217,9 @@ class SettingsDialog(QDialog):
             or (new_tls and bool(prev.get("verify_tls_cert", False)) != self.verify_tls.isChecked())
             or bool(prev.get("randomize_identity", True)) != new_rand
             or (not new_rand and _sanitize_custom_nick(str(prev.get("custom_nick", ""))) != new_nick)
+            or bool(prev.get("nickserv_enabled", False)) != new_ns_enabled
+            or (new_ns_enabled and str(prev.get("nickserv_service") or "NickServ") != new_ns_service)
+            or bool(typed_ns_pw)
             or iface_changed
         )
         self.backend.update_config(
@@ -2093,6 +2246,12 @@ class SettingsDialog(QDialog):
                 "clean_saved_filenames": self.clean_filenames.isChecked(),
                 "organize_by_author": self.org_by_author.isChecked(),
                 "notify_queue_complete": self.notify_complete.isChecked(),
+                "show_topic_banner": self.show_topic_banner.isChecked(),
+                "show_notices_badge": self.show_notices_badge.isChecked(),
+                "honest_ctcp_version": self.honest_ctcp.isChecked(),
+                "nickserv_enabled": new_ns_enabled,
+                "nickserv_service": new_ns_service,
+                "nickserv_password_dpapi": new_ns_token,
                 "track_download_history": self.track_history.isChecked(),
                 "check_for_updates": self.check_updates.isChecked(),
             }
@@ -2367,6 +2526,13 @@ class MainWindow(QMainWindow):
         self._heading_labels = {1: "Title", 2: "Author", 3: "Format", 4: "Size", 5: "Bot"}
         self._search_started_at: Optional[float] = None
         self._search_stage_text: str = STAGE_LABELS["idle"]
+        self.channel_notices: List[dict] = []
+        self.unread_notices: int = 0
+        self._current_topic_info: Optional[dict] = None
+        self._dismissed_topic_key: Optional[Tuple[str, str]] = None
+        self._topic_expanded: bool = False
+        self._active_alert: Optional[dict] = None
+        self._notices_tab_index: int = 1
 
         self.setWindowTitle("IRC Book Fetcher")
         if ICON_PATH.exists():
@@ -2436,6 +2602,14 @@ class MainWindow(QMainWindow):
         self.irc_pill.setObjectName("statusPill")
         hdr_bar.addWidget(self.irc_pill)
 
+        self.notices_pill = QPushButton("Notices (0)")
+        self.notices_pill.setObjectName("noticesPill")
+        self.notices_pill.setCursor(Qt.PointingHandCursor)
+        self.notices_pill.setToolTip("Open Channel Notices & Announcements")
+        self.notices_pill.setVisible(False)
+        self.notices_pill.clicked.connect(self._open_notices_tab)
+        hdr_bar.addWidget(self.notices_pill)
+
         hdr_bar.addStretch()
 
         self.channel_combo = QComboBox()
@@ -2478,6 +2652,52 @@ class MainWindow(QMainWindow):
         vb.addWidget(recheck_btn)
         self.vpn_banner.setVisible(False)
         main.addWidget(self.vpn_banner)
+
+        # Channel Alert Banner (KICK / BAN / +R / +i / Op Warning — never hidden by topic toggle)
+        self.alert_banner = QFrame()
+        self.alert_banner.setObjectName("alertBanner")
+        ab = QHBoxLayout(self.alert_banner)
+        ab.setContentsMargins(14, 8, 14, 8)
+        ab.setSpacing(8)
+        self.alert_banner_lbl = QLabel("")
+        self.alert_banner_lbl.setTextFormat(Qt.PlainText)
+        self.alert_banner_lbl.setWordWrap(True)
+        ab.addWidget(self.alert_banner_lbl, 1)
+        alert_view_btn = QPushButton("View Notices")
+        alert_view_btn.clicked.connect(self._open_notices_tab)
+        ab.addWidget(alert_view_btn)
+        alert_ack_btn = QPushButton("Acknowledge & Clear")
+        alert_ack_btn.clicked.connect(self._acknowledge_channel_alert)
+        ab.addWidget(alert_ack_btn)
+        self.alert_banner.setVisible(False)
+        main.addWidget(self.alert_banner)
+
+        # Subtle Collapsible/Dismissible Channel Topic Banner
+        self.topic_banner = QFrame()
+        self.topic_banner.setObjectName("topicBanner")
+        tb = QHBoxLayout(self.topic_banner)
+        tb.setContentsMargins(12, 6, 10, 6)
+        tb.setSpacing(8)
+        self.topic_lbl = QLabel("")
+        self.topic_lbl.setTextFormat(Qt.PlainText)
+        self.topic_lbl.setWordWrap(False)
+        self.topic_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        tb.addWidget(self.topic_lbl, 1)
+        self.topic_expand_btn = QPushButton("Expand")
+        self.topic_expand_btn.setToolTip("Expand or collapse full channel topic")
+        self.topic_expand_btn.clicked.connect(self._toggle_topic_expand)
+        tb.addWidget(self.topic_expand_btn)
+        topic_notices_btn = QPushButton("Notices")
+        topic_notices_btn.setToolTip("View channel topics, MOTD, and op announcements")
+        topic_notices_btn.clicked.connect(self._open_notices_tab)
+        tb.addWidget(topic_notices_btn)
+        topic_dismiss_btn = QPushButton("✕")
+        topic_dismiss_btn.setFixedWidth(28)
+        topic_dismiss_btn.setToolTip("Dismiss banner until topic or channel changes")
+        topic_dismiss_btn.clicked.connect(self._dismiss_topic_banner)
+        tb.addWidget(topic_dismiss_btn)
+        self.topic_banner.setVisible(False)
+        main.addWidget(self.topic_banner)
 
         # ================= ROW 2: SEARCH BAR CARD =================
         search_card = QFrame()
@@ -2524,6 +2744,7 @@ class MainWindow(QMainWindow):
         self.status_lbl.setObjectName("muted")
         st_row.addWidget(self.status_lbl)
         self.notice_lbl = QLabel("")
+        self.notice_lbl.setTextFormat(Qt.PlainText)
         self.notice_lbl.setObjectName("noticeOk")
         self.notice_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.notice_lbl.setWordWrap(True)
@@ -2695,6 +2916,50 @@ class MainWindow(QMainWindow):
         dl_lay.addWidget(self.dl_table, 1)
 
         self.tabs.addTab(dl_tab, "Download Queue")
+
+        notices_tab = QWidget()
+        notices_lay = QVBoxLayout(notices_tab)
+        notices_lay.setContentsMargins(10, 8, 10, 8)
+        notices_lay.setSpacing(6)
+        notices_top = QHBoxLayout()
+        notices_top.setSpacing(8)
+        notices_filter_lbl = QLabel("Filter:")
+        notices_filter_lbl.setObjectName("muted")
+        notices_top.addWidget(notices_filter_lbl)
+        self.notices_filter_combo = QComboBox()
+        self.notices_filter_combo.setMinimumWidth(165)
+        for key, label in (
+            ("all", "All Notices"),
+            ("topic", "Topic & Rules"),
+            ("ops", "Ops & Services"),
+            ("alert", "Alerts & Warnings"),
+            ("motd", "Server & MOTD"),
+            ("bot", "Bot Notices"),
+        ):
+            self.notices_filter_combo.addItem(label, key)
+        self.notices_filter_combo.currentIndexChanged.connect(self._render_notices)
+        notices_top.addWidget(self.notices_filter_combo)
+        notices_top.addStretch()
+        mark_read_btn = QPushButton("Mark Read")
+        mark_read_btn.clicked.connect(self._mark_notices_read)
+        copy_notices_btn = QPushButton("Copy")
+        copy_notices_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.notices_view.toPlainText()))
+        clear_notices_btn = QPushButton("Clear")
+        clear_notices_btn.clicked.connect(self._clear_notices)
+        notices_top.addWidget(mark_read_btn)
+        notices_top.addWidget(copy_notices_btn)
+        notices_top.addWidget(clear_notices_btn)
+        notices_lay.addLayout(notices_top)
+        self.notices_view = QPlainTextEdit()
+        self.notices_view.setObjectName("logView")
+        self.notices_view.setReadOnly(True)
+        self.notices_view.setMaximumBlockCount(400)
+        self.notices_view.setPlaceholderText(
+            "Channel topics, server MOTD, op announcements, ChanServ/NickServ messages, and warnings will appear here."
+        )
+        notices_lay.addWidget(self.notices_view, 1)
+        self._notices_tab_index = self.tabs.addTab(notices_tab, "Notices")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
 
         log_tab = QWidget()
         log_lay = QVBoxLayout(log_tab)
@@ -2900,6 +3165,7 @@ class MainWindow(QMainWindow):
         self.vpn_banner_lbl.setStyleSheet(
             "color: #991b1b; font-weight: 600;" if is_light else "color: #fecaca; font-weight: 600;"
         )
+        self._style_etiquette_banners()
         _apply_dark_titlebar(self, dark=not is_light)
         if persist:
             self.backend.update_config({"theme": self.theme}, recheck_vpn=False)
@@ -2969,7 +3235,25 @@ class MainWindow(QMainWindow):
             self._render_downloads()
         elif event == "cooldown_tick":
             self.cooldown_remaining = int(data.get("cooldown_remaining", 0))
-            self.cooldown_lbl.setText(f"Next request in {self.cooldown_remaining}s…" if self.cooldown_remaining > 0 else "")
+            reason = sanitize_irc_text(str(data.get("reason") or ""), max_len=120)
+            if self.cooldown_remaining > 0:
+                if reason:
+                    self.cooldown_lbl.setText(f"Paused {self.cooldown_remaining}s — {reason}")
+                else:
+                    self.cooldown_lbl.setText(f"Next request in {self.cooldown_remaining}s…")
+            else:
+                self.cooldown_lbl.setText("")
+        elif event == "channel_topic":
+            self._on_channel_topic(data)
+        elif event == "channel_notice":
+            self._on_channel_notice(data)
+        elif event == "channel_alert":
+            self._on_channel_alert(data)
+        elif event == "throttle_backoff":
+            delay = int(data.get("delay_seconds", 0))
+            reason = sanitize_irc_text(str(data.get("reason") or ""), max_len=140)
+            if delay > 0:
+                self.cooldown_lbl.setText(f"Rate-limit backoff ({delay}s): {reason}")
         elif event == "download_progress":
             did = int(data["id"])
             self.progress_map[did] = data
@@ -3021,8 +3305,212 @@ class MainWindow(QMainWindow):
         else:
             self.irc_pill.setText(f"● IRC Idle{suffix}")
             self.irc_pill.setObjectName("statusPill")
+            self.topic_banner.setVisible(False)
         self.irc_pill.style().unpolish(self.irc_pill)
         self.irc_pill.style().polish(self.irc_pill)
+
+    def _style_etiquette_banners(self) -> None:
+        is_light = self.theme == THEME_LIGHT
+        sev = str((self._active_alert or {}).get("severity") or "warn")
+        if sev == "error":
+            self.alert_banner.setObjectName("alertBannerErr")
+            self.alert_banner_lbl.setStyleSheet(
+                "color: #991b1b; font-weight: 600;" if is_light else "color: #fecaca; font-weight: 600;"
+            )
+        else:
+            self.alert_banner.setObjectName("alertBanner")
+            self.alert_banner_lbl.setStyleSheet(
+                "color: #92400e; font-weight: 600;" if is_light else "color: #fde68a; font-weight: 600;"
+            )
+        self.alert_banner.style().unpolish(self.alert_banner)
+        self.alert_banner.style().polish(self.alert_banner)
+        self.topic_lbl.setStyleSheet(
+            "color: #163b42; font-size: 9pt;" if is_light else "color: #e8dde1; font-size: 9pt;"
+        )
+
+    def _on_channel_topic(self, data: dict) -> None:
+        chan = sanitize_irc_text(str(data.get("channel") or ""), max_len=64)
+        topic = sanitize_irc_text(str(data.get("topic") or ""), max_len=600)
+        set_by = sanitize_irc_text(str(data.get("set_by") or ""), max_len=64)
+        set_at = int(data.get("set_at") or 0)
+        prev = self._current_topic_info or {}
+        changed = (
+            str(prev.get("channel") or "").lower() != chan.lower()
+            or str(prev.get("topic") or "") != topic
+            or bool(data.get("is_update"))
+        )
+        self._current_topic_info = {
+            "channel": chan,
+            "topic": topic,
+            "set_by": set_by,
+            "set_at": set_at,
+        }
+        if changed:
+            self._dismissed_topic_key = None
+        self._refresh_topic_banner_visibility()
+
+    def _refresh_topic_banner_visibility(self) -> None:
+        cfg = self.backend.get_config()
+        show_setting = bool(cfg.get("show_topic_banner", True))
+        info = self._current_topic_info
+        if not show_setting or not info or not info.get("topic"):
+            self.topic_banner.setVisible(False)
+            return
+        key = (str(info["channel"]).lower(), str(info["topic"]))
+        if self._dismissed_topic_key == key:
+            self.topic_banner.setVisible(False)
+            return
+        prefix = f"{info['channel']} Topic: " if info.get("channel") else "Topic: "
+        full_text = prefix + str(info["topic"])
+        if self._topic_expanded:
+            self.topic_lbl.setText(full_text)
+        else:
+            avail_w = max(240, self.topic_lbl.width() or (self.width() - 260))
+            elided = self.topic_lbl.fontMetrics().elidedText(full_text, Qt.ElideRight, avail_w)
+            self.topic_lbl.setText(elided)
+        meta = ""
+        if info.get("set_by"):
+            meta = f"\n\nSet by {info['set_by']}"
+            if info.get("set_at"):
+                try:
+                    dt = datetime.fromtimestamp(int(info["set_at"])).strftime("%Y-%m-%d %H:%M")
+                    meta += f" on {dt}"
+                except Exception:
+                    pass
+        self.topic_lbl.setToolTip(f"{prefix}{info['topic']}{meta}")
+        self.topic_lbl.setWordWrap(self._topic_expanded)
+        self.topic_expand_btn.setText("Collapse" if self._topic_expanded else "Expand")
+        self._style_etiquette_banners()
+        self.topic_banner.setVisible(True)
+
+    def _toggle_topic_expand(self) -> None:
+        self._topic_expanded = not self._topic_expanded
+        self._refresh_topic_banner_visibility()
+
+    def _dismiss_topic_banner(self) -> None:
+        if self._current_topic_info:
+            self._dismissed_topic_key = (
+                str(self._current_topic_info.get("channel") or "").lower(),
+                str(self._current_topic_info.get("topic") or ""),
+            )
+        self.topic_banner.setVisible(False)
+
+    def _on_channel_alert(self, data: dict) -> None:
+        msg = sanitize_irc_text(str(data.get("message") or data.get("reason") or ""), max_len=400)
+        if not msg:
+            return
+        self._active_alert = dict(data)
+        self.alert_banner_lbl.setText(msg)
+        self._style_etiquette_banners()
+        self.alert_banner.setVisible(True)
+
+    def _acknowledge_channel_alert(self) -> None:
+        alert = self._active_alert or {}
+        chan = str(alert.get("channel") or "").strip()
+        kind = str(alert.get("kind") or "")
+        self._active_alert = None
+        self.alert_banner.setVisible(False)
+        if chan and kind in ("kick", "banned", "invite_only", "registered_only", "channel_full", "bad_key", "no_such_channel", "too_many_channels"):
+            self.backend.clear_channel_block(chan)
+
+    def _notice_matches_filter(self, item: dict, flt: str) -> bool:
+        cat = item["category"]
+        sev = item["severity"]
+        if flt == "topic":
+            return cat in ("topic", "notice")
+        if flt == "ops":
+            return cat in ("op", "service")
+        if flt == "alert":
+            return cat == "alert" or sev in ("warn", "error")
+        if flt == "motd":
+            return cat == "motd"
+        if flt == "bot":
+            return cat == "bot"
+        return True
+
+    def _format_notice_line(self, item: dict) -> str:
+        cat_tags = {
+            "topic": "TOPIC",
+            "motd": "MOTD",
+            "op": "OP",
+            "service": "SERVICE",
+            "notice": "NOTICE",
+            "bot": "BOT",
+            "alert": "ALERT",
+        }
+        ts = datetime.fromtimestamp(item["ts"]).strftime("%H:%M:%S")
+        tag = cat_tags.get(item["category"], item["category"].upper())
+        chan_part = f" {item['channel']}" if item["channel"] else ""
+        sender = item["sender"] or "server"
+        text = item["text"]
+        if "\n" in text:
+            indented = "\n    ".join(text.splitlines())
+            return f"[{ts}] [{tag}{chan_part}] <{sender}>\n    {indented}"
+        return f"[{ts}] [{tag}{chan_part}] <{sender}> {text}"
+
+    def _on_channel_notice(self, data: dict) -> None:
+        entry = {
+            "category": str(data.get("category") or "notice"),
+            "sender": sanitize_irc_text(str(data.get("sender") or "server"), max_len=64),
+            "channel": sanitize_irc_text(str(data.get("channel") or ""), max_len=64),
+            "text": str(data.get("text") or ""),
+            "ts": float(data.get("ts") or time.time()),
+            "severity": str(data.get("severity") or "info"),
+            "unread": bool(data.get("unread", True)),
+        }
+        if not entry["text"].strip():
+            return
+        self.channel_notices.append(entry)
+        if len(self.channel_notices) > 400:
+            self.channel_notices = self.channel_notices[-400:]
+        if entry["unread"] and self.tabs.currentIndex() != self._notices_tab_index:
+            self.unread_notices += 1
+        self._update_notices_badge()
+        flt = str(self.notices_filter_combo.currentData() or "all")
+        if self._notice_matches_filter(entry, flt):
+            self.notices_view.appendPlainText(self._format_notice_line(entry))
+
+    def _update_notices_badge(self) -> None:
+        show_badge = bool(self.backend.get_config().get("show_notices_badge", True))
+        if self.unread_notices > 0 and show_badge:
+            self.tabs.setTabText(self._notices_tab_index, f"Notices ({self.unread_notices})")
+            self.notices_pill.setText(f"● Notices ({self.unread_notices})")
+            self.notices_pill.setVisible(True)
+        else:
+            self.tabs.setTabText(self._notices_tab_index, "Notices")
+            self.notices_pill.setVisible(False)
+
+    def _open_notices_tab(self) -> None:
+        self.tabs.setCurrentIndex(self._notices_tab_index)
+        self._mark_notices_read()
+
+    def _on_tab_changed(self, index: int) -> None:
+        if index == self._notices_tab_index:
+            self._mark_notices_read()
+
+    def _mark_notices_read(self) -> None:
+        self.unread_notices = 0
+        for item in self.channel_notices:
+            item["unread"] = False
+        self._update_notices_badge()
+
+    def _clear_notices(self) -> None:
+        self.channel_notices.clear()
+        self.unread_notices = 0
+        self._update_notices_badge()
+        self.notices_view.clear()
+
+    def _render_notices(self) -> None:
+        flt = str(self.notices_filter_combo.currentData() or "all")
+        lines = [
+            self._format_notice_line(item)
+            for item in self.channel_notices
+            if self._notice_matches_filter(item, flt)
+        ]
+        self.notices_view.setPlainText("\n".join(lines))
+        sb = self.notices_view.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())
 
     def _render_search_state(self, st: dict) -> None:
         stage = st.get("stage", "idle")
@@ -3738,6 +4226,8 @@ class MainWindow(QMainWindow):
         if SettingsDialog(self, self.backend).exec() == QDialog.Accepted:
             self._render_channels()
             self._render_catalog()
+            self._refresh_topic_banner_visibility()
+            self._update_notices_badge()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._elapsed_timer.stop()

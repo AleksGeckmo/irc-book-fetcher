@@ -65,6 +65,7 @@ Pre-configured with **IRCHighWay `#ebooks`** and **Undernet `#bookz`**. You can 
 
 - Groups duplicate copies across bots and automatically falls back to alternate bots if the primary one is offline or busy (toggleable in **Settings**). Right-click any row to switch bots manually or deprioritize broken/Reverse-DCC-only bots.
 - **Toggleable quality-of-life options:** Marks previously downloaded books with `✓` using a local log (survives **Clear Finished**, zero disk scanning), offers a 1-click button to retry searches on your alternate saved channel, supports clean `Author - Title.ext` filenames and optional `Author/` subfolders, flashes the taskbar when a queue finishes, and includes a SHA-256 verifier in the Update dialog.
+- **Good-citizen IRC etiquette:** Surfaces live channel topics (collapsible/dismissible banner), server MOTDs, op announcements, and ChanServ/NickServ/server notices in a dedicated **Notices** tab with an unread badge; stops auto-rejoin on `KICK`/`BAN` with the exact op/server reason; respects server/bot rate-limit backoff automatically; sends clean `PART`/`QUIT` messages; and includes optional Windows DPAPI-encrypted `NickServ IDENTIFY` support (off by default) for `+R` channels.
 - Downloads one book at a time with a polite cooldown between requests.
 - Includes **Light & Dark themes** (toggle anytime from the top-right corner).
 - Saves files to `Downloads\Books` by default (changeable in **Settings**).

@@ -2015,5 +2015,443 @@ class TestEndToEndMockIrcDcc(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestIrcEtiquette(unittest.TestCase):
+    def test_sanitize_irc_text_html_escape_and_redaction(self) -> None:
+        from etiquette import escape_irc_html, redact_irc_command, sanitize_irc_text
+
+        dirty = "Hello \x02bold\x1d\x1f\x1e\x11 \x0304,01color \x04FF00AA,001122hex \u202e\u2066\u200b\ufeffworld\r\n\x07"
+        clean = sanitize_irc_text(dirty)
+        for ch in ("\x02", "\x03", "\x04", "\x1d", "\x1f", "\x1e", "\x11", "\u202e", "\u2066", "\u200b", "\ufeff", "\r", "\n", "\x07"):
+            self.assertNotIn(ch, clean)
+        self.assertEqual(clean, "Hello bold color hex world")
+
+        truncated = sanitize_irc_text("abcdefghij", max_len=6)
+        self.assertLessEqual(len(truncated), 6)
+        self.assertTrue(truncated.endswith("..."))
+        self.assertEqual(sanitize_irc_text("abcdef", max_len=3), "abc")
+
+        self.assertEqual(
+            escape_irc_html('<a href="x">click</a>'),
+            "&lt;a href=&quot;x&quot;&gt;click&lt;/a&gt;",
+        )
+
+        secret_cases = [
+            ("PASS s3cr3t", "s3cr3t"),
+            ("OPER admin pass123", "pass123"),
+            ("PRIVMSG NickServ :IDENTIFY hunter2", "hunter2"),
+            ("NS IDENTIFY hunter2", "hunter2"),
+            ("AUTHENTICATE dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+        ]
+        for raw_cmd, secret in secret_cases:
+            redacted = redact_irc_command(raw_cmd)
+            self.assertNotIn(secret, redacted)
+            self.assertIn("[REDACTED]", redacted)
+
+        self.assertEqual(redact_irc_command("AUTHENTICATE PLAIN"), "AUTHENTICATE PLAIN")
+        self.assertEqual(redact_irc_command("PRIVMSG #ebooks :@search dune"), "PRIVMSG #ebooks :@search dune")
+
+    def test_channel_roster_names_mode_and_nick_tracking(self) -> None:
+        from etiquette import ChannelRoster
+
+        roster = ChannelRoster()
+        roster.ingest_names("#ebooks", "@OpAlice &AdminBob +VoicedCarole %HalfOpDave RegularEve")
+        self.assertTrue(roster.is_op("#ebooks", "OpAlice"))
+        self.assertTrue(roster.is_op("#ebooks", "opalice"))
+        self.assertTrue(roster.is_op("#ebooks", "AdminBob"))
+        self.assertTrue(roster.is_op("#ebooks", "HalfOpDave"))
+        self.assertFalse(roster.is_op("#ebooks", "VoicedCarole"))
+        self.assertFalse(roster.is_op("#ebooks", "RegularEve"))
+
+        roster.apply_mode("#ebooks", "+l-o+o", ["100", "OpAlice", "RegularEve"])
+        self.assertFalse(roster.is_op("#ebooks", "OpAlice"))
+        self.assertTrue(roster.is_op("#ebooks", "RegularEve"))
+
+        roster.handle_nick_change("RegularEve", "EveNew")
+        self.assertTrue(roster.is_op("#ebooks", "EveNew"))
+        self.assertFalse(roster.is_op("#ebooks", "RegularEve"))
+
+        roster.remove_nick("EveNew", "#ebooks")
+        self.assertFalse(roster.is_op("#ebooks", "EveNew"))
+
+    def test_classify_irc_messages_filters_chatter_and_surfaces_ops_and_services(self) -> None:
+        from etiquette import classify_irc_message
+
+        ops = {"opnick"}
+        self.assertIsNone(
+            classify_irc_message("PRIVMSG", "RegularEve", "#ebooks", "@search dune", channel_ops=ops)
+        )
+        self.assertIsNone(
+            classify_irc_message("PRIVMSG", "RegularEve", "#ebooks", "!Oatmeal book.epub", channel_ops=ops)
+        )
+        # Even ops running routine @search/!bot triggers should not spam Notices
+        self.assertIsNone(
+            classify_irc_message("PRIVMSG", "OpNick", "#ebooks", "@search dune", channel_ops=ops)
+        )
+
+        op_warn = classify_irc_message(
+            "PRIVMSG", "OpNick", "#ebooks", "BookReader please do not flood", own_nick="BookReader", channel_ops=ops
+        )
+        self.assertIsNotNone(op_warn)
+        assert op_warn is not None
+        self.assertEqual(op_warn.category, "op")
+        self.assertEqual(op_warn.severity, "warn")
+        self.assertTrue(op_warn.unread)
+
+        svc = classify_irc_message("NOTICE", "ChanServ", "#ebooks", "Welcome to #ebooks")
+        self.assertIsNotNone(svc)
+        assert svc is not None
+        self.assertEqual(svc.category, "service")
+        self.assertTrue(svc.unread)
+
+        generic_srv = classify_irc_message(
+            "NOTICE", "irc.irchighway.net", "*", "*** Looking up your hostname..."
+        )
+        self.assertIsNotNone(generic_srv)
+        assert generic_srv is not None
+        self.assertFalse(generic_srv.unread)
+
+        routine_bot = classify_irc_message(
+            "NOTICE", "Search", "BookReader", "Your search has been accepted for results"
+        )
+        self.assertIsNotNone(routine_bot)
+        assert routine_bot is not None
+        self.assertEqual(routine_bot.category, "bot")
+        self.assertFalse(routine_bot.unread)
+
+        warn_bot = classify_irc_message(
+            "NOTICE", "Oatmeal", "BookReader", "Queue is full, wait 45 seconds"
+        )
+        self.assertIsNotNone(warn_bot)
+        assert warn_bot is not None
+        self.assertEqual(warn_bot.category, "bot")
+        self.assertEqual(warn_bot.severity, "warn")
+        self.assertTrue(warn_bot.unread)
+
+        rules = classify_irc_message(
+            "PRIVMSG", "InfoBot", "#ebooks", "Welcome to #ebooks - please read the channel rules"
+        )
+        self.assertIsNotNone(rules)
+        assert rules is not None
+        self.assertEqual(rules.category, "notice")
+        self.assertTrue(rules.unread)
+
+    def test_parse_throttle_backoff_numerics_durations_and_benign(self) -> None:
+        from etiquette import parse_throttle_backoff
+
+        r439 = parse_throttle_backoff("Target change too fast. Please wait 42 seconds.", numeric="439")
+        self.assertIsNotNone(r439)
+        assert r439 is not None
+        self.assertEqual(r439.delay_seconds, 42)
+        self.assertEqual(r439.scope, "server")
+
+        r404 = parse_throttle_backoff("Cannot send to channel (+m moderated)", numeric="404")
+        self.assertIsNotNone(r404)
+        assert r404 is not None
+        self.assertTrue(r404.is_hard_block)
+        self.assertEqual(r404.scope, "channel")
+
+        rq = parse_throttle_backoff("Queue is full, try again in 1m 30s")
+        self.assertIsNotNone(rq)
+        assert rq is not None
+        self.assertEqual(rq.delay_seconds, 90)
+        self.assertEqual(rq.scope, "download")
+
+        rs = parse_throttle_backoff("You already have a search in progress")
+        self.assertIsNotNone(rs)
+        assert rs is not None
+        self.assertEqual(rs.delay_seconds, 25)
+        self.assertEqual(rs.scope, "search")
+
+        rhi = parse_throttle_backoff("Please wait 9999 seconds")
+        self.assertIsNotNone(rhi)
+        assert rhi is not None
+        self.assertEqual(rhi.delay_seconds, 300)
+
+        rlo = parse_throttle_backoff("Please wait 1 second")
+        self.assertIsNotNone(rlo)
+        assert rlo is not None
+        self.assertEqual(rlo.delay_seconds, 5)
+
+        self.assertIsNone(parse_throttle_backoff("Your search has been accepted, please wait"))
+
+    def test_motd_topic_and_live_topic_update_capture(self) -> None:
+        events: list[tuple[str, dict]] = []
+        client = IrcDccClient(
+            config_getter=lambda: {},
+            emit=lambda ev, data: events.append((ev, data)),
+            allow_loopback_for_tests=True,
+        )
+        client.current_nick = "BookReader"
+
+        async def _run() -> None:
+            await client._handle_line(":irc.example 375 BookReader :- irc.example Message of the day -")
+            await client._handle_line(":irc.example 372 BookReader :- \x02Welcome\x02 to IRCHighWay")
+            await client._handle_line(":irc.example 372 BookReader :- \x0304Please follow channel rules")
+            await client._handle_line(":irc.example 376 BookReader :End of /MOTD command.")
+            await client._handle_line(":irc.example 332 BookReader #ebooks :\x0303Rules: No flooding")
+            await client._handle_line(":irc.example 333 BookReader #ebooks OpNick!op@host 1700000000")
+            await client._handle_line(":OpNick!op@host TOPIC #ebooks :Updated rules: Use @search politely")
+
+        asyncio.run(_run())
+
+        motd_notices = [d for ev, d in events if ev == "channel_notice" and d.get("category") == "motd"]
+        self.assertEqual(len(motd_notices), 1)
+        self.assertFalse(motd_notices[0]["unread"])
+        self.assertIn("Welcome to IRCHighWay", motd_notices[0]["text"])
+        self.assertNotIn("\x02", motd_notices[0]["text"])
+        self.assertNotIn("\x03", motd_notices[0]["text"])
+
+        topic_events = [d for ev, d in events if ev == "channel_topic"]
+        self.assertEqual(len(topic_events), 3)
+        self.assertEqual(topic_events[0]["topic"], "Rules: No flooding")
+        self.assertEqual(topic_events[1]["set_by"], "OpNick")
+        self.assertEqual(topic_events[1]["set_at"], 1700000000)
+        self.assertTrue(topic_events[2]["is_update"])
+        self.assertEqual(topic_events[2]["topic"], "Updated rules: Use @search politely")
+
+    def test_kick_and_ban_prevent_auto_rejoin_until_cleared(self) -> None:
+        from irc_dcc import ChannelBlockedError
+
+        events: list[tuple[str, dict]] = []
+        client = IrcDccClient(
+            config_getter=lambda: {"server": "127.0.0.1", "port": 6667, "use_tls": False, "channel": "#ebooks"},
+            emit=lambda ev, data: events.append((ev, data)),
+            allow_loopback_for_tests=True,
+            local_ip_override="127.0.0.1",
+        )
+        client.current_nick = "BookReader"
+        client.joined_channels.add("#ebooks")
+
+        async def _run() -> None:
+            await client._handle_line(":OpNick!op@host KICK #ebooks BookReader :Please do not flood")
+            self.assertNotIn("#ebooks", client.joined_channels)
+            block = client.get_channel_block("#ebooks")
+            self.assertIsNotNone(block)
+            assert block is not None
+            self.assertEqual(block["kind"], "kick")
+            with self.assertRaises(ChannelBlockedError):
+                await client.ensure_connected("#ebooks")
+
+            client.clear_channel_block("#ebooks")
+            self.assertIsNone(client.get_channel_block("#ebooks"))
+
+            await client._handle_line(":irc.example 474 BookReader #ebooks :Cannot join channel (+b)")
+            b474 = client.get_channel_block("#ebooks")
+            self.assertIsNotNone(b474)
+            assert b474 is not None
+            self.assertEqual(b474["kind"], "banned")
+            with self.assertRaises(ChannelBlockedError):
+                await client.ensure_connected("#ebooks")
+
+            client.clear_channel_block("#ebooks")
+            await client._handle_line(":irc.example 477 BookReader #ebooks :You need a registered nick")
+            b477 = client.get_channel_block("#ebooks")
+            self.assertIsNotNone(b477)
+            assert b477 is not None
+            self.assertEqual(b477["kind"], "registered_only")
+
+        asyncio.run(_run())
+
+        alerts = [d for ev, d in events if ev == "channel_alert"]
+        self.assertGreaterEqual(len(alerts), 3)
+        self.assertIn("Auto-rejoin is stopped", alerts[0]["message"])
+        self.assertIn("NickServ", alerts[2]["message"])
+
+    def test_join_settle_delay_and_part_on_channel_switch(self) -> None:
+        import time
+
+        async def _run() -> None:
+            received: list[str] = []
+
+            async def _irc_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                nick = "User"
+                try:
+                    while True:
+                        raw = await reader.readline()
+                        if not raw:
+                            break
+                        line = raw.decode("utf-8", errors="replace").strip()
+                        received.append(line)
+                        if line.startswith("NICK "):
+                            nick = line.split()[1]
+                        elif line.startswith("USER "):
+                            writer.write(f":irc.local 001 {nick} :Welcome\r\n".encode())
+                            await writer.drain()
+                        elif line.startswith("JOIN "):
+                            ch = line.split()[1]
+                            writer.write(f":irc.local 353 {nick} = {ch} :@ChanOp {nick}\r\n".encode())
+                            writer.write(f":irc.local 366 {nick} {ch} :End of /NAMES\r\n".encode())
+                            await writer.drain()
+                        elif line.startswith("QUIT"):
+                            break
+                finally:
+                    writer.close()
+
+            srv = await asyncio.start_server(_irc_handler, "127.0.0.1", 0)
+            port = srv.sockets[0].getsockname()[1]
+            cfg = {
+                "server": "127.0.0.1",
+                "port": port,
+                "use_tls": False,
+                "channel": "#ebooks",
+                "join_settle_seconds": 0.25,
+            }
+            client = IrcDccClient(
+                config_getter=lambda: cfg,
+                emit=lambda _ev, _d: None,
+                allow_loopback_for_tests=True,
+                local_ip_override="127.0.0.1",
+                enforce_settle_in_tests=True,
+            )
+            try:
+                t0 = time.monotonic()
+                await client.ensure_connected("#ebooks")
+                elapsed = time.monotonic() - t0
+                self.assertGreaterEqual(elapsed, 0.20)
+                self.assertTrue(client.roster.is_op("#ebooks", "ChanOp"))
+
+                await client.ensure_connected("#bookz")
+                part_idx = next(i for i, l in enumerate(received) if l == "PART #ebooks :Switching channels")
+                join_idx = next(i for i, l in enumerate(received) if l == "JOIN #bookz")
+                self.assertLess(part_idx, join_idx)
+
+                await client.disconnect()
+                await asyncio.sleep(0.05)
+                self.assertIn("PART #bookz :Leaving", received)
+                self.assertIn("QUIT :Leaving", received)
+            finally:
+                srv.close()
+                await srv.wait_closed()
+
+        asyncio.run(_run())
+
+    def test_439_and_bot_throttle_record_backoff_and_ctcp_version_toggle(self) -> None:
+        events: list[tuple[str, dict]] = []
+        cfg = {"honest_ctcp_version": True}
+        client = IrcDccClient(
+            config_getter=lambda: cfg,
+            emit=lambda ev, data: events.append((ev, data)),
+            allow_loopback_for_tests=True,
+        )
+        client.current_nick = "BookReader"
+        sent: list[str] = []
+
+        async def _fake_send(line: str) -> None:
+            sent.append(line)
+
+        client._send_raw = _fake_send  # type: ignore[method-assign]
+
+        async def _run() -> None:
+            await client._handle_line(":irc.example 439 BookReader :Target change too fast. Please wait 42 seconds.")
+            rem, reason = client.get_throttle_remaining()
+            self.assertGreater(rem, 30.0)
+            self.assertIn("42 seconds", reason)
+
+            await client._handle_line(":Oatmeal!bot@host NOTICE BookReader :Queue is full, wait 60 seconds")
+            rem2, _ = client.get_throttle_remaining()
+            self.assertGreater(rem2, 45.0)
+
+            await client._handle_ctcp("OpNick", "VERSION")
+            self.assertEqual(sent[-1], "NOTICE OpNick :\x01VERSION IRC Book Fetcher\x01")
+
+            client._last_ctcp_reply = 0.0
+            cfg["honest_ctcp_version"] = False
+            await client._handle_ctcp("OpNick", "VERSION")
+            self.assertEqual(sent[-1], f"NOTICE OpNick :\x01VERSION {client.identity.ctcp_version}\x01")
+
+        asyncio.run(_run())
+        self.assertGreaterEqual(len([d for ev, d in events if ev == "throttle_backoff"]), 2)
+
+    def test_reconnect_backoff_and_nickserv_reply_parser(self) -> None:
+        from etiquette import compute_reconnect_backoff, parse_nickserv_reply
+
+        self.assertEqual(compute_reconnect_backoff(0), 0.0)
+        self.assertEqual(compute_reconnect_backoff(1), 5.0)
+        self.assertEqual(compute_reconnect_backoff(2), 10.0)
+        self.assertEqual(compute_reconnect_backoff(3), 20.0)
+        self.assertEqual(compute_reconnect_backoff(4), 40.0)
+        self.assertEqual(compute_reconnect_backoff(10), 60.0)
+        self.assertEqual(compute_reconnect_backoff(5000), 60.0)
+
+        self.assertEqual(parse_nickserv_reply("NickServ", "Password accepted - you are now recognized."), "ok")
+        self.assertEqual(parse_nickserv_reply("NickServ", "Password incorrect."), "fail")
+        self.assertIsNone(parse_nickserv_reply("RandomUser", "Password accepted"))
+        self.assertIsNone(parse_nickserv_reply("spoof.host", "Password accepted"))
+
+    def test_dpapi_and_nickserv_identify_never_logs_password(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("DPAPI is Windows-only")
+        from etiquette import dpapi_protect, dpapi_unprotect
+
+        secret = "MyS3cr3tPw!"
+        token = dpapi_protect(secret)
+        self.assertTrue(token.startswith("dpapi:v1:"))
+        self.assertNotIn(secret, token)
+        self.assertEqual(dpapi_unprotect(token), secret)
+        with self.assertRaises(ValueError):
+            dpapi_unprotect("not-a-valid-token")
+
+        async def _run() -> None:
+            received: list[str] = []
+            events: list[tuple[str, dict]] = []
+
+            async def _irc_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                nick = "BookReader"
+                try:
+                    while True:
+                        raw = await reader.readline()
+                        if not raw:
+                            break
+                        line = raw.decode("utf-8", errors="replace").strip()
+                        received.append(line)
+                        if line.startswith("NICK "):
+                            nick = line.split()[1]
+                        elif line.startswith("USER "):
+                            writer.write(f":irc.local 001 {nick} :Welcome\r\n".encode())
+                            await writer.drain()
+                        elif line.startswith("PRIVMSG NickServ :IDENTIFY "):
+                            writer.write(f":NickServ!services@irc.local NOTICE {nick} :Password accepted - you are now recognized.\r\n".encode())
+                            await writer.drain()
+                        elif line.startswith("JOIN "):
+                            ch = line.split()[1]
+                            writer.write(f":irc.local 366 {nick} {ch} :End of /NAMES\r\n".encode())
+                            await writer.drain()
+                        elif line.startswith("QUIT"):
+                            break
+                finally:
+                    writer.close()
+
+            srv = await asyncio.start_server(_irc_handler, "127.0.0.1", 0)
+            port = srv.sockets[0].getsockname()[1]
+            cfg = {
+                "server": "127.0.0.1",
+                "port": port,
+                "use_tls": False,
+                "channel": "#ebooks",
+                "randomize_identity": False,
+                "custom_nick": "BookReader",
+                "nickserv_enabled": True,
+                "nickserv_service": "NickServ",
+                "nickserv_password_dpapi": token,
+            }
+            client = IrcDccClient(
+                config_getter=lambda: cfg,
+                emit=lambda ev, d: events.append((ev, d)),
+                allow_loopback_for_tests=True,
+                local_ip_override="127.0.0.1",
+            )
+            try:
+                await client.ensure_connected("#ebooks")
+                self.assertIn(f"PRIVMSG NickServ :IDENTIFY {secret}", received)
+                for ev, payload in events:
+                    self.assertNotIn(secret, str(payload), f"Password leaked in event {ev}: {payload}")
+                await client.disconnect()
+            finally:
+                srv.close()
+                await srv.wait_closed()
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,20 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import zipfile
 
+from etiquette import (
+    CHANNEL_BLOCK_KINDS,
+    ChannelRoster,
+    ThrottleAdvice,
+    classify_irc_message,
+    compute_reconnect_backoff,
+    dpapi_unprotect,
+    format_channel_block,
+    parse_nickserv_reply,
+    parse_throttle_backoff,
+    redact_irc_command,
+    sanitize_irc_multiline,
+    sanitize_irc_text,
+)
 from identity import Identity, generate_identity, generate_nick
 from parser import _make_dedupe_key, extract_text_from_archive, parse_search_results
 from storage import CatalogStore
@@ -68,7 +82,11 @@ _MIRC_COLOR_RE = re.compile(r"\x03(?:\d{1,2}(?:,\d{1,2})?)?|\x02|\x0f|\x16|\x1d|
 
 
 def _strip_mirc_formatting(value: str) -> str:
-    return _MIRC_COLOR_RE.sub("", value or "").strip()
+    return sanitize_irc_text(value)
+
+
+class ChannelBlockedError(RuntimeError):
+    """Raised when a channel is blocked due to KICK, BAN (474), +i (473), +R (477), etc."""
 
 
 class DccError(RuntimeError):
@@ -318,20 +336,39 @@ class IrcDccClient:
         allow_loopback_for_tests: bool = False,
         local_ip_override: Optional[str] = None,
         verify_exit_ip: bool = True,
+        enforce_settle_in_tests: bool = False,
     ) -> None:
         self._config_getter = config_getter
         self._emit = emit
         self._allow_loopback_for_tests = allow_loopback_for_tests
         self._local_ip_override = local_ip_override
         self._verify_exit_ip = bool(verify_exit_ip and not allow_loopback_for_tests and not local_ip_override)
+        self._enforce_settle_in_tests = bool(enforce_settle_in_tests)
 
         self.identity: Identity = generate_identity()
         self.current_nick: str = self.identity.nick
         self.bound_ip: Optional[str] = None
         self._connected_target: Optional[Tuple[str, int, bool, bool, str]] = None
+        self._server_host: str = ""
         self.state: str = "disconnected"  # disconnected | connecting | connected | error
         self.last_error: Optional[str] = None
         self.joined_channels: Set[str] = set()
+        self._last_active_channel: str = ""
+
+        # Good-citizen IRC etiquette state
+        self.roster = ChannelRoster()
+        self.channel_topics: Dict[str, Dict[str, Any]] = {}
+        self.channel_blocks: Dict[str, Dict[str, Any]] = {}
+        self.motd_lines: List[str] = []
+        self._motd_buf: List[str] = []
+        self._reconnect_failures: int = 0
+        self._last_disconnect_at: float = 0.0
+        self._throttle_until: float = 0.0
+        self._throttle_reason: str = ""
+        self._throttle_scope: str = ""
+        self._nickserv_evt: Optional[asyncio.Event] = None
+        self._nickserv_result: Optional[str] = None
+        self._nickserv_service: str = "NickServ"
 
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
@@ -345,7 +382,9 @@ class IrcDccClient:
         self._join_errors: Dict[str, str] = {}
         self._nick_retries: int = 0
         self._dcc_queue: asyncio.Queue[DccOffer] = asyncio.Queue()
-        self._notice_callbacks: List[Callable[[str, str], None]] = []
+        self._notice_callbacks: List[Callable[..., None]] = []
+        self._throttle_callbacks: List[Callable[[ThrottleAdvice, str], None]] = []
+        self._block_callbacks: List[Callable[[dict], None]] = []
         self._last_ctcp_reply: float = 0.0
 
     def status_dict(self) -> dict:
@@ -356,7 +395,111 @@ class IrcDccClient:
             "bound_ip": self.bound_ip,
             "joined_channels": sorted(self.joined_channels),
             "last_error": self.last_error,
+            "blocked_channels": sorted(self.channel_blocks.keys()),
         }
+
+    def add_throttle_callback(self, cb: Callable[[ThrottleAdvice, str], None]) -> None:
+        self._throttle_callbacks.append(cb)
+
+    def remove_throttle_callback(self, cb: Callable[[ThrottleAdvice, str], None]) -> None:
+        if cb in self._throttle_callbacks:
+            self._throttle_callbacks.remove(cb)
+
+    def add_block_callback(self, cb: Callable[[dict], None]) -> None:
+        self._block_callbacks.append(cb)
+
+    def remove_block_callback(self, cb: Callable[[dict], None]) -> None:
+        if cb in self._block_callbacks:
+            self._block_callbacks.remove(cb)
+
+    def get_channel_block(self, channel: str) -> Optional[dict]:
+        if not channel:
+            return None
+        return self.channel_blocks.get(_sanitize_channel(channel).lower())
+
+    def clear_channel_block(self, channel: Optional[str] = None) -> None:
+        if channel is None:
+            self.channel_blocks.clear()
+        else:
+            self.channel_blocks.pop(_sanitize_channel(channel).lower(), None)
+        self._emit_status()
+
+    def get_throttle_remaining(self) -> Tuple[float, str]:
+        rem = self._throttle_until - time.monotonic()
+        if rem <= 0:
+            return 0.0, ""
+        return rem, self._throttle_reason
+
+    def _record_throttle(self, advice: ThrottleAdvice, sender: str, *, emit_log: bool = True) -> None:
+        now = time.monotonic()
+        new_until = now + float(advice.delay_seconds)
+        if new_until > self._throttle_until:
+            self._throttle_until = new_until
+            self._throttle_reason = f"[{sender}] {advice.reason}" if sender else advice.reason
+            self._throttle_scope = advice.scope
+        if emit_log:
+            self._log(
+                "warn",
+                f"Rate-limit / backoff ({advice.delay_seconds}s, {advice.scope}): {self._throttle_reason}",
+            )
+        self._emit(
+            "throttle_backoff",
+            {
+                "delay_seconds": advice.delay_seconds,
+                "reason": self._throttle_reason,
+                "scope": advice.scope,
+                "is_hard_block": advice.is_hard_block,
+                "ts": time.time(),
+            },
+        )
+        for cb in list(self._throttle_callbacks):
+            try:
+                cb(advice, sender)
+            except Exception:
+                pass
+
+    def _record_channel_block(
+        self,
+        *,
+        kind: str,
+        channel: str,
+        reason: str,
+        actor: str = "",
+        severity: str = "error",
+    ) -> dict:
+        chan = _sanitize_channel(channel)
+        clean_reason = sanitize_irc_text(reason, max_len=300)
+        clean_actor = sanitize_irc_text(actor, max_len=64)
+        message = format_channel_block(kind, chan, clean_reason, actor=clean_actor)
+        block = {
+            "kind": kind,
+            "channel": chan,
+            "actor": clean_actor,
+            "reason": clean_reason,
+            "message": message,
+            "severity": severity,
+            "ts": time.time(),
+        }
+        self.channel_blocks[chan.lower()] = block
+        self._emit("channel_alert", dict(block))
+        self._emit(
+            "channel_notice",
+            {
+                "category": "alert",
+                "sender": clean_actor or self._server_host or "server",
+                "channel": chan,
+                "text": message,
+                "ts": block["ts"],
+                "severity": severity,
+                "unread": True,
+            },
+        )
+        for cb in list(self._block_callbacks):
+            try:
+                cb(block)
+            except Exception:
+                pass
+        return block
 
     def add_notice_callback(self, cb: Callable[[str, str], None]) -> None:
         self._notice_callbacks.append(cb)
@@ -398,8 +541,17 @@ class IrcDccClient:
         """Ensure IRC is connected (bound to configured interface) and joined to channel."""
         cfg = self._config_getter()
         target_channel = _sanitize_channel(channel or str(cfg.get("channel") or "#ebooks"))
+        self._last_active_channel = target_channel
+
+        existing_block = self.get_channel_block(target_channel)
+        if existing_block is not None:
+            raise ChannelBlockedError(existing_block["message"])
 
         async with self._connect_lock:
+            existing_block = self.get_channel_block(target_channel)
+            if existing_block is not None:
+                raise ChannelBlockedError(existing_block["message"])
+
             vpn_ip = self._resolve_bind_ip()
             use_tls = bool(cfg.get("use_tls", True))
             verify_tls = bool(cfg.get("verify_tls_cert", False)) if use_tls else False
@@ -419,6 +571,10 @@ class IrcDccClient:
                 and self._connected_target == want_target
             ):
                 if target_channel.lower() not in {c.lower() for c in self.joined_channels}:
+                    # Politely PART any previous channels on the same server before switching
+                    for old_chan in list(self.joined_channels):
+                        if old_chan.lower() != target_channel.lower():
+                            await self._part_channel_unlocked(old_chan, reason="Switching channels")
                     await self._join_channel(target_channel)
                 return vpn_ip
 
@@ -429,6 +585,73 @@ class IrcDccClient:
             await self._join_channel(target_channel)
             return vpn_ip
 
+    async def _maybe_identify_nickserv(self, cfg: dict) -> None:
+        """Optionally identify to NickServ after 001 welcome and before JOIN."""
+        if not bool(cfg.get("nickserv_enabled", False)):
+            return
+        if bool(cfg.get("randomize_identity", True)):
+            return
+        custom_nick = _sanitize_custom_nick(str(cfg.get("custom_nick", "")))
+        if not custom_nick or self.current_nick.lower() != custom_nick.lower():
+            self._log("warn", "Skipped NickServ IDENTIFY because the requested custom nick was unavailable.")
+            return
+        token = str(cfg.get("nickserv_password_dpapi") or "").strip()
+        if not token:
+            return
+        try:
+            password = dpapi_unprotect(token)
+        except Exception as exc:
+            msg = f"Could not unlock saved NickServ password ({exc}). Re-enter it in Settings."
+            self._log("warn", msg)
+            self._emit(
+                "channel_alert",
+                {
+                    "kind": "nickserv_error",
+                    "channel": "",
+                    "actor": "NickServ",
+                    "reason": msg,
+                    "message": msg,
+                    "severity": "warn",
+                    "ts": time.time(),
+                },
+            )
+            return
+        if not password:
+            return
+
+        service = re.sub(r"[\s\r\n\x00]+", "", str(cfg.get("nickserv_service") or "NickServ").strip()) or "NickServ"
+        self._nickserv_service = service
+        self._nickserv_result = None
+        evt = asyncio.Event()
+        self._nickserv_evt = evt
+        try:
+            self._log("info", f"Identifying with {service} as {self.current_nick}...")
+            await self._send_raw(f"PRIVMSG {service} :IDENTIFY {password}")
+            wait_sec = 1.5 if self._allow_loopback_for_tests else 6.0
+            try:
+                await asyncio.wait_for(evt.wait(), timeout=wait_sec)
+            except asyncio.TimeoutError:
+                self._log("warn", f"No immediate confirmation from {service}; continuing.")
+            if self._nickserv_result == "ok":
+                self._log("info", f"{service} identification accepted.")
+            elif self._nickserv_result == "fail":
+                msg = f"{service} rejected the credentials for {self.current_nick}. Check Settings -> NickServ Identify."
+                self._log("error", msg)
+                self._emit(
+                    "channel_alert",
+                    {
+                        "kind": "nickserv_failed",
+                        "channel": "",
+                        "actor": service,
+                        "reason": msg,
+                        "message": msg,
+                        "severity": "warn",
+                        "ts": time.time(),
+                    },
+                )
+        finally:
+            self._nickserv_evt = None
+
     async def _connect_unlocked(self, vpn_ip: Optional[str], cfg: dict) -> None:
         host = str(cfg.get("server", "irc.irchighway.net")).strip()
         port = int(cfg.get("port", 6697))
@@ -437,14 +660,29 @@ class IrcDccClient:
         randomize_id = bool(cfg.get("randomize_identity", True))
         custom_nick = "" if randomize_id else _sanitize_custom_nick(str(cfg.get("custom_nick", "")))
 
+        # Anti-hammer reconnect backoff after unexpected disconnects/errors
+        if not self._allow_loopback_for_tests and self._reconnect_failures > 0:
+            backoff = compute_reconnect_backoff(self._reconnect_failures)
+            elapsed = time.monotonic() - self._last_disconnect_at
+            remaining = backoff - elapsed
+            if remaining > 0.5:
+                self._log(
+                    "info",
+                    f"Waiting {int(round(remaining))}s before reconnecting (polite anti-flood backoff)...",
+                )
+                await asyncio.sleep(remaining)
+
         self.state = "connecting"
         self.last_error = None
         self.bound_ip = vpn_ip
+        self._server_host = host
         self._connected_target = (host.lower(), port, use_tls, verify_tls, custom_nick)
         self._closing = False
         self._nick_retries = 0
         self._join_errors.clear()
         self.joined_channels.clear()
+        self.roster.clear()
+        self._motd_buf = []
         self._registered_evt = asyncio.Event()
         if randomize_id or not custom_nick:
             self.current_nick = self.identity.nick
@@ -491,6 +729,8 @@ class IrcDccClient:
                 timeout=25,
             )
         except Exception as exc:
+            self._reconnect_failures += 1
+            self._last_disconnect_at = time.monotonic()
             self.state = "error"
             detail = str(exc).strip() or type(exc).__name__
             if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, ssl.SSLEOFError)):
@@ -509,6 +749,8 @@ class IrcDccClient:
         try:
             await asyncio.wait_for(self._registered_evt.wait(), timeout=35)
         except asyncio.TimeoutError as exc:
+            self._reconnect_failures += 1
+            self._last_disconnect_at = time.monotonic()
             err = self.last_error or "Timed out waiting for IRC server registration."
             await self._disconnect_unlocked(silent=True)
             self.state = "error"
@@ -517,6 +759,8 @@ class IrcDccClient:
             raise RuntimeError(err) from exc
 
         if self.state != "connected":
+            self._reconnect_failures += 1
+            self._last_disconnect_at = time.monotonic()
             err = self.last_error or "Disconnected during IRC registration."
             await self._disconnect_unlocked(silent=True)
             self.state = "error"
@@ -524,49 +768,80 @@ class IrcDccClient:
             self._emit_status()
             raise RuntimeError(err)
 
+        await self._maybe_identify_nickserv(cfg)
+
+    async def _part_channel_unlocked(self, channel: str, reason: str = "Leaving") -> None:
+        chan = _sanitize_channel(channel)
+        safe_reason = _strip_irc_ctrl(reason) or "Leaving"
+        if self._writer is not None and not self._writer.is_closing():
+            try:
+                await self._send_raw(f"PART {chan} :{safe_reason}")
+            except Exception:
+                pass
+        self.joined_channels = {c for c in self.joined_channels if c.lower() != chan.lower()}
+        self.roster.clear(chan)
+        self._emit_status()
+
     async def _join_channel(self, channel: str) -> None:
-        key = channel.lower()
+        chan = _sanitize_channel(channel)
+        key = chan.lower()
+        existing_block = self.get_channel_block(chan)
+        if existing_block is not None:
+            raise ChannelBlockedError(existing_block["message"])
+
         self._join_errors.pop(key, None)
         evt = asyncio.Event()
         self._names_events[key] = evt
-        self._log("info", f"Joining {channel}...")
+        self._log("info", f"Joining {chan}...")
         try:
-            await self._send_raw(f"JOIN {channel}")
+            await self._send_raw(f"JOIN {chan}")
             try:
                 await asyncio.wait_for(evt.wait(), timeout=20)
             except asyncio.TimeoutError:
                 # Some servers don't send 366 immediately or channel may be delayed
-                self._log("warn", f"Timed out waiting for /NAMES on {channel}; continuing.")
+                self._log("warn", f"Timed out waiting for /NAMES on {chan}; continuing.")
         finally:
             self._names_events.pop(key, None)
         if key in self._join_errors:
             err = self._join_errors.pop(key)
+            if key in self.channel_blocks:
+                raise ChannelBlockedError(err)
             raise RuntimeError(err)
-        if not self._allow_loopback_for_tests:
-            settle = max(0.0, float(self._config_getter().get("join_settle_seconds", 6.0)))
+        if not self._allow_loopback_for_tests or self._enforce_settle_in_tests:
+            raw_settle = float(self._config_getter().get("join_settle_seconds", 6.0))
+            settle = max(0.0, raw_settle)
             if settle > 0:
+                self._log("info", f"Settling in {chan} ({settle:.0f}s polite join delay)...")
                 await asyncio.sleep(settle)
+        if key in self.channel_blocks:
+            raise ChannelBlockedError(self.channel_blocks[key]["message"])
         if self.state != "connected":
             raise RuntimeError(self.last_error or "Disconnected while joining channel.")
-        self.joined_channels.add(channel)
+        self.joined_channels.add(chan)
         self._emit_status()
 
     async def disconnect(self) -> None:
         async with self._connect_lock:
+            self.channel_blocks.clear()
+            self._reconnect_failures = 0
             await self._disconnect_unlocked(silent=False)
 
     async def _disconnect_unlocked(self, silent: bool = False) -> None:
         self._closing = True
         writer = self._writer
         task = self._read_task
+        chans_to_part = sorted(self.joined_channels)
         self._writer = None
         self._reader = None
         self._read_task = None
         self._connected_target = None
         self.joined_channels.clear()
+        self.roster.clear()
 
         if writer is not None and not writer.is_closing():
             try:
+                for ch in chans_to_part:
+                    writer.write(f"PART {_sanitize_channel(ch)} :Leaving\r\n".encode("utf-8", errors="replace"))
                 writer.write(b"QUIT :Leaving\r\n")
                 await asyncio.wait_for(writer.drain(), timeout=2)
             except Exception:
@@ -629,6 +904,9 @@ class IrcDccClient:
             self.last_error = f"IRC socket error: {exc}"
             self._log("error", self.last_error)
         finally:
+            if not self._closing:
+                self._reconnect_failures += 1
+                self._last_disconnect_at = time.monotonic()
             if self._writer is not None:
                 try:
                     self._writer.close()
@@ -636,8 +914,11 @@ class IrcDccClient:
                     pass
                 self._writer = None
             self.joined_channels.clear()
+            self.roster.clear()
             if not self._registered_evt.is_set():
                 self._registered_evt.set()
+            if self._nickserv_evt is not None and not self._nickserv_evt.is_set():
+                self._nickserv_evt.set()
             if self.state != "error":
                 self.state = "disconnected"
             self._emit_status()
@@ -649,7 +930,7 @@ class IrcDccClient:
             return
 
         if line.startswith("ERROR "):
-            reason = line[6:].lstrip(":")
+            reason = sanitize_irc_text(line[6:].lstrip(":"), max_len=300)
             low = reason.lower()
             if any(k in low for k in ("k-line", "g-line", "banned", "blacklist", "rbl", "drone", "proxy", "vpn")):
                 self.last_error = (
@@ -658,8 +939,22 @@ class IrcDccClient:
                 )
             else:
                 self.last_error = f"Server closed connection: {reason}"
+            self._reconnect_failures += 1
+            self._last_disconnect_at = time.monotonic()
             self.state = "error"
             self._log("error", self.last_error)
+            self._emit(
+                "channel_alert",
+                {
+                    "kind": "server_error",
+                    "channel": "",
+                    "actor": self._server_host or "server",
+                    "reason": reason,
+                    "message": self.last_error,
+                    "severity": "error",
+                    "ts": time.time(),
+                },
+            )
             self._registered_evt.set()
             self._emit_status()
             return
@@ -688,6 +983,9 @@ class IrcDccClient:
         if cmd == "001":
             self.state = "connected"
             self._nick_retries = 0
+            self._reconnect_failures = 0
+            if sender:
+                self._server_host = sender
             if args:
                 self.current_nick = args[0]
             self._log("info", f"Connected to IRC as {self.current_nick} (via {self.bound_ip or 'OS default'}).")
@@ -708,34 +1006,192 @@ class IrcDccClient:
             await self._send_raw(f"NICK {new_nick}")
         elif cmd == "NICK":
             new_nick = trailing or (args[0] if args else "")
+            if new_nick and sender:
+                self.roster.handle_nick_change(sender, new_nick)
             if new_nick and sender.lower() == self.current_nick.lower():
                 self.current_nick = new_nick
                 self._emit_status()
-        elif cmd == "PART" and sender.lower() == self.current_nick.lower():
+        elif cmd == "PART":
             parted = args[0] if args else trailing
-            if parted:
+            if parted and sender:
+                self.roster.remove_nick(sender, parted)
+            if parted and sender.lower() == self.current_nick.lower():
                 self.joined_channels = {c for c in self.joined_channels if c.lower() != parted.lower()}
+                self.roster.clear(parted)
                 self._emit_status()
-        elif cmd == "KICK" and len(args) >= 2 and args[1].lower() == self.current_nick.lower():
+        elif cmd == "QUIT":
+            if sender:
+                self.roster.remove_nick(sender)
+        elif cmd == "KICK" and len(args) >= 2:
             kicked_chan = args[0]
-            self.joined_channels = {c for c in self.joined_channels if c.lower() != kicked_chan.lower()}
-            self._log("warn", f"Kicked from {kicked_chan}: {trailing or 'no reason'}")
-            self._emit_status()
+            kicked_nick = args[1]
+            if kicked_nick.lower() == self.current_nick.lower():
+                self.joined_channels = {c for c in self.joined_channels if c.lower() != kicked_chan.lower()}
+                self.roster.clear(kicked_chan)
+                clean_reason = sanitize_irc_text(trailing, max_len=300) or "no reason"
+                self._log("warn", f"Kicked from {kicked_chan} by {sender or 'op'}: {clean_reason}")
+                self._record_channel_block(
+                    kind="kick",
+                    channel=kicked_chan,
+                    reason=clean_reason,
+                    actor=sender,
+                    severity="error",
+                )
+                self._emit_status()
+            else:
+                self.roster.remove_nick(kicked_nick, kicked_chan)
+        elif cmd == "375":
+            self._motd_buf = []
+        elif cmd == "372":
+            motd_line = trailing[2:] if trailing.startswith("- ") else trailing
+            self._motd_buf.append(motd_line)
+        elif cmd == "376":
+            motd_text = sanitize_irc_multiline(self._motd_buf)
+            self._motd_buf = []
+            if motd_text:
+                self.motd_lines = [ln for ln in motd_text.splitlines() if ln]
+                self._emit(
+                    "channel_notice",
+                    {
+                        "category": "motd",
+                        "sender": sender or self._server_host or "server",
+                        "channel": "",
+                        "text": motd_text,
+                        "ts": time.time(),
+                        "severity": "info",
+                        "unread": False,
+                    },
+                )
         elif cmd == "332" and len(args) >= 2:
-            self._log("info", f"Topic [{args[1]}]: {trailing}")
+            chan = args[1]
+            clean_topic = sanitize_irc_text(trailing, max_len=600)
+            info = self.channel_topics.get(chan.lower(), {"channel": chan})
+            info.update({"channel": chan, "topic": clean_topic, "is_update": False, "ts": time.time()})
+            self.channel_topics[chan.lower()] = info
+            self._log("info", f"Topic [{chan}]: {clean_topic}")
+            self._emit("channel_topic", dict(info))
+            if clean_topic:
+                self._emit(
+                    "channel_notice",
+                    {
+                        "category": "topic",
+                        "sender": sender or self._server_host or "server",
+                        "channel": chan,
+                        "text": clean_topic,
+                        "ts": info["ts"],
+                        "severity": "info",
+                        "unread": True,
+                    },
+                )
+        elif cmd == "333" and len(args) >= 4:
+            chan = args[1]
+            set_by = sanitize_irc_text(args[2].split("!", 1)[0], max_len=64)
+            set_at = int(args[3]) if args[3].isdigit() else 0
+            info = self.channel_topics.get(chan.lower())
+            if info is not None:
+                info["set_by"] = set_by
+                info["set_at"] = set_at
+                self._emit("channel_topic", dict(info))
+        elif cmd == "TOPIC" and len(args) >= 1:
+            chan = args[0]
+            clean_topic = sanitize_irc_text(trailing, max_len=600)
+            clean_sender = sanitize_irc_text(sender, max_len=64)
+            now_ts = time.time()
+            info = {
+                "channel": chan,
+                "topic": clean_topic,
+                "set_by": clean_sender,
+                "set_at": int(now_ts),
+                "is_update": True,
+                "ts": now_ts,
+            }
+            self.channel_topics[chan.lower()] = info
+            self._log("info", f"Topic updated [{chan}] by {clean_sender or 'op'}: {clean_topic or '(cleared)'}")
+            self._emit("channel_topic", dict(info))
+            self._emit(
+                "channel_notice",
+                {
+                    "category": "topic",
+                    "sender": clean_sender or "op",
+                    "channel": chan,
+                    "text": f"Topic changed: {clean_topic}" if clean_topic else "Topic cleared.",
+                    "ts": now_ts,
+                    "severity": "info",
+                    "unread": True,
+                },
+            )
+        elif cmd == "353" and len(args) >= 3:
+            self.roster.ingest_names(args[2], trailing)
+        elif cmd == "MODE" and len(args) >= 2 and args[0].startswith("#"):
+            self.roster.apply_mode(args[0], args[1], args[2:])
         elif cmd == "366" and len(args) >= 2:
             chan = args[1].lower()
             evt = self._names_events.get(chan)
             if evt:
                 evt.set()
         elif cmd in ("403", "405", "470", "471", "473", "474", "475", "476", "477") and len(args) >= 2:
-            chan = args[1].lower()
-            detail = f"Cannot join {args[1]} ({cmd}): {trailing or ' '.join(args[2:])}"
+            chan_raw = args[1]
+            chan = chan_raw.lower()
+            raw_reason = sanitize_irc_text(trailing or " ".join(args[2:]), max_len=300)
+            block_kind = CHANNEL_BLOCK_KINDS.get(cmd)
+            if block_kind and cmd in ("471", "473", "474", "475", "477"):
+                block = self._record_channel_block(
+                    kind=block_kind,
+                    channel=chan_raw,
+                    reason=raw_reason,
+                    actor=sender or self._server_host or "server",
+                    severity="error",
+                )
+                detail = block["message"]
+            else:
+                detail = f"Cannot join {chan_raw} ({cmd}): {raw_reason}"
             self._join_errors[chan] = detail
             self._log("error", detail)
             evt = self._names_events.get(chan)
             if evt:
                 evt.set()
+        elif cmd in ("404", "439"):
+            raw_reason = sanitize_irc_text(trailing or " ".join(args), max_len=300)
+            detail = f"IRC error ({cmd}): {raw_reason}"
+            self._log("error", detail)
+            advice = parse_throttle_backoff(raw_reason, numeric=cmd, sender=sender)
+            if advice is not None:
+                self._record_throttle(advice, sender or self._server_host or "server", emit_log=False)
+            self._emit(
+                "channel_notice",
+                {
+                    "category": "alert",
+                    "sender": sanitize_irc_text(sender, max_len=64) or self._server_host or "server",
+                    "channel": args[1] if len(args) >= 2 and args[1].startswith("#") else self._last_active_channel,
+                    "text": detail,
+                    "ts": time.time(),
+                    "severity": "warn",
+                    "unread": True,
+                },
+            )
+            if advice is not None and advice.is_hard_block:
+                self._emit(
+                    "channel_alert",
+                    {
+                        "kind": f"irc_{cmd}",
+                        "channel": args[1] if len(args) >= 2 and args[1].startswith("#") else self._last_active_channel,
+                        "actor": sanitize_irc_text(sender, max_len=64) or self._server_host or "server",
+                        "reason": raw_reason,
+                        "message": detail,
+                        "severity": "warn",
+                        "ts": time.time(),
+                    },
+                )
+            for cb in list(self._notice_callbacks):
+                try:
+                    cb(sender or "server", detail, True)
+                except TypeError:
+                    try:
+                        cb(sender or "server", detail)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
         elif cmd in ("NOTICE", "PRIVMSG"):
             target = args[0] if args else ""
             if trailing.startswith("\x01") and trailing.endswith("\x01"):
@@ -743,10 +1199,50 @@ class IrcDccClient:
                     ctcp = trailing[1:-1]
                     await self._handle_ctcp(sender, ctcp)
             else:
-                # Surface private notices / bot messages cleanly
+                clean_msg = _strip_mirc_formatting(trailing)
                 is_private = target.lower() == self.current_nick.lower()
+                if self._nickserv_evt is not None and not self._nickserv_evt.is_set():
+                    ns_res = parse_nickserv_reply(sender, clean_msg, self._nickserv_service)
+                    if ns_res is not None:
+                        self._nickserv_result = ns_res
+                        self._nickserv_evt.set()
+
+                cfg = self._config_getter()
+                ctx_chan = target if target.startswith("#") else self._last_active_channel
+                notice_obj = classify_irc_message(
+                    cmd,
+                    sender,
+                    target,
+                    trailing,
+                    channel=ctx_chan if target.startswith("#") else "",
+                    own_nick=self.current_nick,
+                    channel_ops=self.roster.ops_for(ctx_chan),
+                    server_host=self._server_host,
+                    search_prefix=str(cfg.get("search_prefix", "@search")),
+                )
+                if notice_obj is not None:
+                    self._emit("channel_notice", notice_obj.to_dict())
+                    if notice_obj.category == "op" and notice_obj.severity == "warn":
+                        self._emit(
+                            "channel_alert",
+                            {
+                                "kind": "op_warning",
+                                "channel": notice_obj.channel or ctx_chan,
+                                "actor": notice_obj.sender,
+                                "reason": notice_obj.text,
+                                "message": f"Channel Op [{notice_obj.sender}]: {notice_obj.text}",
+                                "severity": "warn",
+                                "ts": notice_obj.ts,
+                            },
+                        )
+
+                if is_private or (notice_obj and notice_obj.category in ("op", "service", "bot")):
+                    advice = parse_throttle_backoff(clean_msg, sender=sender)
+                    if advice is not None:
+                        self._record_throttle(advice, sender or self._server_host or "server")
+
+                # Surface private notices / bot messages cleanly to search/download waiters
                 if is_private or cmd == "NOTICE":
-                    clean_msg = _strip_mirc_formatting(trailing)
                     if sender and clean_msg:
                         self._log("notice", f"[{sender}] {clean_msg}")
                         for cb in list(self._notice_callbacks):
@@ -760,7 +1256,7 @@ class IrcDccClient:
                             except Exception:
                                 pass
         elif cmd.isdigit() and 400 <= int(cmd) < 600 and cmd not in ("422", "433"):
-            detail = f"IRC error ({cmd}): {trailing or ' '.join(args)}"
+            detail = f"IRC error ({cmd}): {sanitize_irc_text(trailing or ' '.join(args), max_len=300)}"
             self._log("error", detail)
             for cb in list(self._notice_callbacks):
                 try:
@@ -784,7 +1280,12 @@ class IrcDccClient:
             if not safe_sender:
                 return
             if upper == "VERSION":
-                await self._send_raw(f"NOTICE {safe_sender} :\x01VERSION {self.identity.ctcp_version}\x01")
+                cfg = self._config_getter()
+                if bool(cfg.get("honest_ctcp_version", False)):
+                    ver = "IRC Book Fetcher"
+                else:
+                    ver = self.identity.ctcp_version
+                await self._send_raw(f"NOTICE {safe_sender} :\x01VERSION {ver}\x01")
             else:
                 # Sanitize & truncate PING payload to avoid reflection abuse
                 payload = re.sub(r"[^\x20-\x7e]", "", ctcp[4:].strip())[:32]
@@ -988,6 +1489,38 @@ class BookFetcherEngine:
         self._cooldown_remaining: int = 0
         self._pending_download_ids: List[int] = []
         self._download_fallbacks: Dict[int, List[dict]] = {}
+        self.irc.add_block_callback(self._on_channel_blocked)
+
+    def _on_channel_blocked(self, block: dict) -> None:
+        """Stop in-flight activity on a KICK/BAN channel so we never auto-rejoin."""
+        blocked_chan = str(block.get("channel") or "").lower()
+        if not blocked_chan:
+            return
+        cfg_chan = _sanitize_channel(str(self._config_getter().get("channel") or "#ebooks")).lower()
+        if self._search_cancel_event is not None and blocked_chan == cfg_chan:
+            self._search_cancel_event.set()
+        if self._current_download_id is not None and self._current_cancel_event is not None:
+            cur = self.store.get_download(self._current_download_id)
+            if cur and _sanitize_channel(str(cur.get("channel") or cfg_chan)).lower() == blocked_chan:
+                self._current_cancel_event.set()
+        # Cancel pending queued downloads targeting the blocked channel so the queue doesn't hammer JOIN
+        remaining_ids: List[int] = []
+        changed = False
+        for did in self._pending_download_ids:
+            row = self.store.get_download(did)
+            row_chan = _sanitize_channel(str((row or {}).get("channel") or cfg_chan)).lower()
+            if row and row_chan == blocked_chan:
+                self._download_fallbacks.pop(did, None)
+                self.store.update_download(did, status="failed", error=str(block.get("message") or "Channel access blocked."))
+                changed = True
+            else:
+                remaining_ids.append(did)
+        self._pending_download_ids = remaining_ids
+        if changed:
+            self._emit("downloads_updated", {"downloads": self.store.list_downloads(), "cooldown_remaining": self._cooldown_remaining})
+
+    def clear_channel_block(self, channel: Optional[str] = None) -> None:
+        self.irc.clear_channel_block(channel)
 
     def cancel_search(self) -> None:
         if self._search_cancel_event is not None:
@@ -1085,18 +1618,48 @@ class BookFetcherEngine:
                     no_results_evt.set()
 
             notice_registered = False
+            throttle_registered = False
+            search_throttled = False
+
+            def on_throttle(advice: ThrottleAdvice, sender: str) -> None:
+                nonlocal search_throttled
+                if advice.scope in ("search", "server", "channel"):
+                    search_throttled = True
+                    self._set_search_state(
+                        notice=f"Paused ({advice.delay_seconds}s backoff) — [{sender}] {advice.reason}"
+                    )
+
             try:
                 async with self._io_lock:
                     if cancel_evt.is_set():
                         raise asyncio.CancelledError("Search cancelled by user.")
+                    # Respect active server/bot throttle backoff politely before sending
+                    rem_backoff, backoff_reason = self.irc.get_throttle_remaining()
+                    if rem_backoff > 0.5:
+                        wait_s = int(round(rem_backoff))
+                        self._set_search_state(
+                            stage="backoff",
+                            notice=f"Waiting {wait_s}s (respecting rate limit: {backoff_reason})",
+                        )
+                        for sec in range(wait_s, 0, -1):
+                            if cancel_evt.is_set():
+                                raise asyncio.CancelledError("Search cancelled by user.")
+                            self._set_search_state(
+                                stage="backoff",
+                                notice=f"Waiting {sec}s (respecting rate limit: {backoff_reason})",
+                            )
+                            await asyncio.sleep(1.0)
+
                     # 1. VPN check + connect + join
                     self._set_search_state(stage="connecting")
                     bind_ip = await self.irc.ensure_connected(channel)
 
-                    # 2. Register notice handler inside _io_lock right before @search (no stale notices)
+                    # 2. Register notice & throttle handlers inside _io_lock right before @search (no stale notices)
                     self.irc.drain_dcc_queue()
                     self.irc.add_notice_callback(on_notice)
                     notice_registered = True
+                    self.irc.add_throttle_callback(on_throttle)
+                    throttle_registered = True
                     self._set_search_state(stage="searching")
                     await self.irc.send_privmsg(channel, f"{search_prefix} {query}")
                     self._emit("log", {"level": "info", "message": f"Sent {search_prefix} {query} to {channel}", "ts": time.time()})
@@ -1125,7 +1688,7 @@ class BookFetcherEngine:
                                 )
                                 self._emit("search_complete", {"search_id": search_id, "query": query, "count": 0})
                                 return {"search_id": search_id, "query": query, "entries": []}
-                            if can_retry and not retried and not bot_replied and time.monotonic() >= retry_at:
+                            if can_retry and not retried and not bot_replied and not search_throttled and time.monotonic() >= retry_at:
                                 retried = True
                                 self._set_search_state(notice="No bot response after 25s — retrying search once…")
                                 self._emit("log", {"level": "info", "message": f"Retrying {search_prefix} {query} on {channel}", "ts": time.time()})
@@ -1231,6 +1794,8 @@ class BookFetcherEngine:
                 self._search_cancel_event = None
                 if notice_registered:
                     self.irc.remove_notice_callback(on_notice)
+                if throttle_registered:
+                    self.irc.remove_throttle_callback(on_throttle)
 
     def enqueue_downloads(self, items: List[dict]) -> List[dict]:
         created: List[dict] = []
@@ -1300,18 +1865,21 @@ class BookFetcherEngine:
 
             await self._process_single_download(row)
 
-            # Polite cooldown between consecutive bot requests
+            # Polite cooldown (and any active rate-limit backoff) between consecutive bot requests
             if self._pending_download_ids:
                 cfg = self._config_getter()
                 cooldown = max(0, int(cfg.get("cooldown_seconds", 10)))
-                for rem in range(cooldown, 0, -1):
+                rem_backoff, backoff_reason = self.irc.get_throttle_remaining()
+                effective_wait = max(cooldown, int(round(rem_backoff)))
+                tick_reason = backoff_reason if rem_backoff > cooldown else ""
+                for rem in range(effective_wait, 0, -1):
                     if not self._pending_download_ids:
                         break
                     self._cooldown_remaining = rem
-                    self._emit("cooldown_tick", {"cooldown_remaining": rem})
+                    self._emit("cooldown_tick", {"cooldown_remaining": rem, "reason": tick_reason})
                     await asyncio.sleep(1)
                 self._cooldown_remaining = 0
-                self._emit("cooldown_tick", {"cooldown_remaining": 0})
+                self._emit("cooldown_tick", {"cooldown_remaining": 0, "reason": ""})
 
     async def _process_single_download(self, row: dict) -> None:
         download_id = row["id"]
@@ -1424,6 +1992,17 @@ class BookFetcherEngine:
                         )
 
                         bind_ip = await self.irc.ensure_connected(channel)
+                        rem_backoff, backoff_reason = self.irc.get_throttle_remaining()
+                        if rem_backoff > 0.5:
+                            wait_s = int(round(rem_backoff))
+                            for sec in range(wait_s, 0, -1):
+                                if cancel_evt.is_set():
+                                    raise asyncio.CancelledError("Download cancelled.")
+                                self._cooldown_remaining = sec
+                                self._emit("cooldown_tick", {"cooldown_remaining": sec, "reason": backoff_reason})
+                                await asyncio.sleep(1.0)
+                            self._cooldown_remaining = 0
+                            self._emit("cooldown_tick", {"cooldown_remaining": 0, "reason": ""})
                         self.irc.drain_dcc_queue()
                         await self.irc.send_privmsg(channel, attempt["raw_trigger"])
                         self.store.update_download(download_id, status="waiting_bot")
@@ -1554,7 +2133,7 @@ class BookFetcherEngine:
                         part_path.unlink(missing_ok=True)
                     self.store.update_download(download_id, status="cancelled", error="Cancelled by user.")
                     return
-                except VpnGateError as exc:
+                except (VpnGateError, ChannelBlockedError) as exc:
                     if part_path and part_path.exists():
                         part_path.unlink(missing_ok=True)
                     self.store.update_download(download_id, status="failed", error=str(exc))

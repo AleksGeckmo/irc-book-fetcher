@@ -13,7 +13,10 @@ IRC Book Fetcher is an open-source personal utility shared **as-is** under the M
   - Blocks executable and script extensions (`.exe`, `.bat`, `.cmd`, `.ps1`, `.vbs`, `.js`, `.msi`, `.scr`, `.lnk`, `.hta`, `.dll`, etc.).
   - Enforces ZIP bomb & transfer size limits (`20 MB` decompressed search list, `25 MB` search DCC, `512 MB` single-book ZIP extract, `1 GB` book DCC).
   - Sanitizes Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1–9`, `LPT1–9`), caps filename lengths, strips traversal paths, and verifies destination containment.
-- **IRC hardening:** Strips CR/LF/NUL control characters on outbound commands, strips mIRC formatting codes in notices, and rate-limits/truncates `CTCP VERSION` & `CTCP PING` replies.
+- **IRC hardening & credential protection:**
+  - Strips CR/LF/NUL control characters on outbound commands, strips mIRC color/formatting (`\x02`–`\x1f`, `\x04` hex colors), Unicode BiDi overrides, and zero-width characters from incoming text, and renders all untrusted IRC topics, alerts, and notices strictly as plain text (zero HTML/link injection).
+  - Rate-limits and truncates `CTCP VERSION` & `CTCP PING` replies, clamps server/bot backoff durations (`5–300s`) to prevent DoS lockouts, and stops auto-rejoin on `KICK`/`BAN`/`+i`/`+R` blocks.
+  - Optional `NickServ IDENTIFY` credentials (off by default) are encrypted locally with Windows DPAPI (`CryptProtectData`, scoped to the current Windows user account), never stored in plaintext in `config.json`, and strictly redacted from all logs and UI events.
 
 ## What Is Not Protected (Threat Model Assumptions)
 - **Unsigned release binary:** `IRCBookFetcher.exe` is not code-signed. Verify its SHA-256 against `SHA256SUMS.txt` on the Release page, inspect the GitHub Actions workflow, or run directly from source (`python src/app.py`).
